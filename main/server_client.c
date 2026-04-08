@@ -1081,19 +1081,20 @@ static void process_detach_job(void)
 static void process_refresh_files_job(const wimill_config_t *cfg)
 {
     ESP_LOGI(TAG, "JOB: refresh_files");
-    if (msc_get_state() != MSC_STATE_USB_DETACHED || !sdcard_is_mounted()) {
-        ESP_LOGI(TAG, "refresh_files deferred: usb_status=%s", usb_status_str());
-        if (msc_get_state() == MSC_STATE_USB_ATTACHED && safe_to_switch_usb()) {
-            if (msc_detach() == ESP_OK) {
-                ESP_LOGI(TAG, "refresh_files FSM: detached, waiting next loop");
-            }
+    if (msc_get_state() == MSC_STATE_USB_DETACHED && sdcard_is_mounted()) {
+        if (!safe_to_use_sd()) {
+            return;
         }
+        if (send_files_snapshot(cfg, true) != ESP_OK) {
+            finish_job_with_error("files_sync_failed");
+            return;
+        }
+        finish_job_done("files_synced");
         return;
     }
-    if (!safe_to_use_sd()) {
-        return;
-    }
-    if (send_files_snapshot(cfg, true) != ESP_OK) {
+
+    ESP_LOGI(TAG, "refresh_files using cached snapshot: usb_status=%s", usb_status_str());
+    if (send_files_snapshot(cfg, false) != ESP_OK) {
         finish_job_with_error("files_sync_failed");
         return;
     }
