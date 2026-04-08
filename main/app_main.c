@@ -64,6 +64,12 @@ void app_main(void)
         ESP_LOGE(TAG, "Button init failed: %s", esp_err_to_name(err));
     }
 
+    err = server_client_prepare_boot_snapshot();
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Boot file snapshot failed: %s", esp_err_to_name(err));
+    }
+
     err = msc_init();
     if (err != ESP_OK)
     {

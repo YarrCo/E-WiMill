@@ -713,6 +713,7 @@ static esp_err_t send_files_snapshot(const wimill_config_t *cfg, bool refresh_no
     }
 
     if (!s_cached_files_valid) {
+        ESP_LOGI(TAG, "FILES sync deferred: no cached snapshot yet");
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -1001,6 +1002,35 @@ static void finish_job_done(const char *message)
     clear_pending_job();
 }
 
+esp_err_t server_client_prepare_boot_snapshot(void)
+{
+    esp_err_t err = ESP_OK;
+
+    if (sdcard_is_mounted()) {
+        return ESP_OK;
+    }
+
+    sdcard_set_mode(SDCARD_MODE_APP);
+
+    err = sdcard_mount();
+    if (err != ESP_OK) {
+        sdcard_set_mode(SDCARD_MODE_USB);
+        return err;
+    }
+
+    err = capture_files_snapshot();
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "BOOT snapshot captured");
+    }
+
+    if (sdcard_unmount() != ESP_OK) {
+        ESP_LOGW(TAG, "BOOT snapshot unmount failed");
+    }
+
+    sdcard_set_mode(SDCARD_MODE_USB);
+    return err;
+}
+
 static void process_download_job(const wimill_config_t *cfg)
 {
     esp_err_t err = ESP_OK;
@@ -1191,8 +1221,11 @@ static void server_client_task(void *arg)
 
         if (s_files_sync_due && !s_pending_result.active) {
             bool need_fresh = (msc_get_state() == MSC_STATE_USB_DETACHED && sdcard_is_mounted());
-            if (send_files_snapshot(&cfg, need_fresh) == ESP_OK) {
+            esp_err_t files_err = send_files_snapshot(&cfg, need_fresh);
+            if (files_err == ESP_OK) {
                 reset_retry_delay();
+                next_retry_tick = 0;
+            } else if (files_err == ESP_ERR_INVALID_STATE) {
                 next_retry_tick = 0;
             } else {
                 next_retry_tick = now + pdMS_TO_TICKS(next_retry_delay_ms());
