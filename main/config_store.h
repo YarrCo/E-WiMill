@@ -8,6 +8,10 @@
 #define CONFIG_STA_SSID_LEN 33
 #define CONFIG_STA_PSK_LEN 65
 #define CONFIG_LAST_IP_LEN 16
+#define CONFIG_SERVER_URL_LEN 128
+
+#define CONFIG_SERVER_URL_DEFAULT "http://192.168.1.48:8000"
+#define CONFIG_POLL_INTERVAL_DEFAULT 5
 
 typedef enum {
     WIFI_BOOT_AP = 0,
@@ -20,6 +24,8 @@ typedef struct {
     char sta_psk[CONFIG_STA_PSK_LEN];
     uint16_t web_port;
     char last_sta_ip[CONFIG_LAST_IP_LEN];
+    char server_url[CONFIG_SERVER_URL_LEN];
+    int poll_interval_sec;
     uint8_t wifi_boot_mode;
 } wimill_config_t;
 

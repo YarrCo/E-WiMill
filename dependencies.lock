@@ -1,10 +1,23 @@
 dependencies:
   espressif/esp_tinyusb:
-    dependencies: []
+    component_hash: fa0c96d7bdc3fe37383d735e2839a9007200a0b6bc039458d45d004b50146e81
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    - name: espressif/tinyusb
+      registry_url: https://components.espressif.com
+      require: public
+      version: '>=0.17.0~2'
     source:
-      path: C:\Users\Charlie\Documents\Project_ESP32\E-WiMill\components\espressif__esp_tinyusb
-      type: local
-    version: 2.0.1~1
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    - esp32h4
+    version: 2.1.1
   espressif/led_strip:
     component_hash: f0d1b7f93eb3ee57bcfd220656176b0b5616e1947f89ed44364555cf910c4840
     dependencies:
@@ -22,7 +35,7 @@ dependencies:
       require: private
       version: '>=5.0'
     source:
-      registry_url: https://components.espressif.com/
+      registry_url: https://components.espressif.com
       type: service
     targets:
     - esp32s2
@@ -37,8 +50,7 @@ dependencies:
 direct_dependencies:
 - espressif/esp_tinyusb
 - espressif/led_strip
-- espressif/tinyusb
 - idf
-manifest_hash: 11fbc7edab5088b91a9e18c47dc58969b158b95d5aaa544b3fcd0cbd5e2812ae
+manifest_hash: cd258c7abc365096c564961ce1dd05e5e3f1a243aaa80f5457c56b3876daced0
 target: esp32s3
 version: 2.0.0

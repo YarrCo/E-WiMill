@@ -108,6 +108,11 @@ static bool fileop_is_busy(void)
     return uxQueueMessagesWaiting(s_fileop_queue) > 0;
 }
 
+bool cli_is_busy(void)
+{
+    return fileop_is_busy();
+}
+
 static bool ensure_vfs_ready(void)
 {
     if (s_switching) {

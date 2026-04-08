@@ -30,7 +30,9 @@ void config_load_defaults(wimill_config_t *cfg)
     copy_str(cfg->sta_ssid, sizeof(cfg->sta_ssid), "");
     copy_str(cfg->sta_psk, sizeof(cfg->sta_psk), "");
     copy_str(cfg->last_sta_ip, sizeof(cfg->last_sta_ip), "0.0.0.0");
+    copy_str(cfg->server_url, sizeof(cfg->server_url), CONFIG_SERVER_URL_DEFAULT);
     cfg->web_port = 8080;
+    cfg->poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
     cfg->wifi_boot_mode = WIFI_BOOT_AP;
 }
 
@@ -84,6 +86,11 @@ esp_err_t config_load(wimill_config_t *cfg)
         nvs_close(nvs);
         return err;
     }
+    err = read_str(nvs, "server_url", cfg->server_url, sizeof(cfg->server_url));
+    if (err != ESP_OK) {
+        nvs_close(nvs);
+        return err;
+    }
 
     uint8_t boot = cfg->wifi_boot_mode;
     err = nvs_get_u8(nvs, "wifi_boot", &boot);
@@ -106,6 +113,22 @@ esp_err_t config_load(wimill_config_t *cfg)
         return err;
     }
 
+    int32_t poll_interval = cfg->poll_interval_sec;
+    err = nvs_get_i32(nvs, "poll_sec", &poll_interval);
+    if (err == ESP_OK) {
+        cfg->poll_interval_sec = (poll_interval > 0) ? (int)poll_interval : CONFIG_POLL_INTERVAL_DEFAULT;
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+        nvs_close(nvs);
+        return err;
+    }
+
+    if (cfg->server_url[0] == '\0') {
+        copy_str(cfg->server_url, sizeof(cfg->server_url), CONFIG_SERVER_URL_DEFAULT);
+    }
+    if (cfg->poll_interval_sec <= 0) {
+        cfg->poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
+    }
+
     nvs_close(nvs);
     return ESP_OK;
 }
@@ -126,8 +149,10 @@ esp_err_t config_save(const wimill_config_t *cfg)
     if (err == ESP_OK) err = nvs_set_str(nvs, "sta_ssid", cfg->sta_ssid);
     if (err == ESP_OK) err = nvs_set_str(nvs, "sta_psk", cfg->sta_psk);
     if (err == ESP_OK) err = nvs_set_str(nvs, "last_sta_ip", cfg->last_sta_ip);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "server_url", cfg->server_url);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "wifi_boot", cfg->wifi_boot_mode);
     if (err == ESP_OK) err = nvs_set_u16(nvs, "web_port", cfg->web_port);
+    if (err == ESP_OK) err = nvs_set_i32(nvs, "poll_sec", cfg->poll_interval_sec);
     if (err == ESP_OK) err = nvs_commit(nvs);
 
     nvs_close(nvs);

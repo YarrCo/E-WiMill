@@ -25,6 +25,9 @@
 #define MSC_SUBSECTOR_COUNT (MSC_SECTOR_SIZE / MSC_SUBSECTOR_SIZE)
 #define MSC_SUBSECTOR_MASK_FULL ((uint8_t)((1u << MSC_SUBSECTOR_COUNT) - 1u))
 #define MSC_DETACH_DELAY_MS 500
+#define MSC_TINYUSB_TASK_STACK 4096
+#define MSC_TINYUSB_TASK_PRIORITY 4
+#define MSC_UNINSTALL_DELAY_MS 250
 
 // --- USB DESCRIPTORS (MANUAL) ---
 #define USB_VID 0x303A
@@ -407,8 +410,8 @@ static esp_err_t msc_enable(void)
             .vbus_monitor_io = -1,
         },
         .task = {
-            .size = 8192,
-            .priority = 5,
+            .size = MSC_TINYUSB_TASK_STACK,
+            .priority = MSC_TINYUSB_TASK_PRIORITY,
 #if CONFIG_FREERTOS_UNICORE
             .xCoreID = 0,
 #else
@@ -434,21 +437,31 @@ static esp_err_t msc_enable(void)
     return ESP_OK;
 }
 
-static void msc_disable(void)
+static esp_err_t msc_disable(void)
 {
+    esp_err_t err = ESP_OK;
+
     if (!s_usb_enabled)
-        return;
+        return ESP_OK;
     lock_io();
-    flush_cache_locked();
+    err = flush_cache_locked();
     s_cache.valid = false;
     unlock_io();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "flush before USB detach failed: %s", esp_err_to_name(err));
+    }
 
     tud_disconnect();
-    // Даем время хосту понять отключение
-    vTaskDelay(pdMS_TO_TICKS(100));
-    tinyusb_driver_uninstall();
+    vTaskDelay(pdMS_TO_TICKS(MSC_UNINSTALL_DELAY_MS));
+    err = tinyusb_driver_uninstall();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tinyusb uninstall failed: %s", esp_err_to_name(err));
+        return err;
+    }
     s_usb_enabled = false;
     s_card = NULL;
+    vTaskDelay(pdMS_TO_TICKS(MSC_UNINSTALL_DELAY_MS));
+    return ESP_OK;
 }
 
 esp_err_t msc_init(void)
@@ -514,7 +527,10 @@ esp_err_t msc_detach(void)
     if (s_state == MSC_STATE_USB_DETACHED)
         return ESP_OK;
 
-    msc_disable();
+    if (msc_disable() != ESP_OK) {
+        set_state(MSC_STATE_ERROR);
+        return ESP_FAIL;
+    }
     sdcard_set_mode(SDCARD_MODE_APP);
     vTaskDelay(pdMS_TO_TICKS(MSC_DETACH_DELAY_MS));
 

@@ -7,6 +7,7 @@ idf_component_register(
         "sdcard.c"
         "led_status.c"
         "msc.c"
+        "server_client.c"
         "setup_mode.c"
         "web_fs.c"
     INCLUDE_DIRS
@@ -19,11 +20,13 @@ idf_component_register(
         led_strip
         esp_tinyusb
         esp_http_server
+        esp_http_client
         esp_netif
         esp_event
         esp_wifi
         nvs_flash
         mdns
+        json
     PRIV_REQUIRES
         esp_timer
 )

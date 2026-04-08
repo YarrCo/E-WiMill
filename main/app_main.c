@@ -10,6 +10,7 @@
 #include "cli.h"
 #include "led_status.h"
 #include "msc.h"
+#include "server_client.h"
 #include "setup_mode.h"
 #include "wimill_pins.h"
 
@@ -75,6 +76,12 @@ void app_main(void)
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "CLI start failed: %s", esp_err_to_name(err));
+    }
+
+    err = server_client_start();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Server client start failed: %s", esp_err_to_name(err));
     }
 
     while (true)

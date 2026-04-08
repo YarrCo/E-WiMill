@@ -586,6 +586,21 @@ static bool apply_config_form(const char *body, char *err, size_t err_len)
             if (port > 0 && port < 65536)
                 next.web_port = (uint16_t)port;
         }
+        else if (strcmp(key, "server_url") == 0)
+        {
+            if (val[0] != '\0')
+                strncpy(next.server_url, val, sizeof(next.server_url));
+            else
+                strncpy(next.server_url, CONFIG_SERVER_URL_DEFAULT, sizeof(next.server_url));
+        }
+        else if (strcmp(key, "poll_interval_sec") == 0)
+        {
+            int poll_sec = atoi(val);
+            if (poll_sec > 0)
+                next.poll_interval_sec = poll_sec;
+            else
+                next.poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
+        }
         else if (strcmp(key, "wifi_boot") == 0)
         {
             if (strcmp(val, "sta") == 0)
@@ -594,6 +609,11 @@ static bool apply_config_form(const char *body, char *err, size_t err_len)
                 next.wifi_boot_mode = WIFI_BOOT_AP;
         }
     }
+    next.dev_name[sizeof(next.dev_name) - 1] = '\0';
+    next.sta_ssid[sizeof(next.sta_ssid) - 1] = '\0';
+    next.sta_psk[sizeof(next.sta_psk) - 1] = '\0';
+    next.last_sta_ip[sizeof(next.last_sta_ip) - 1] = '\0';
+    next.server_url[sizeof(next.server_url) - 1] = '\0';
     if (config_save(&next) == ESP_OK)
     {
         cfg_lock();
@@ -711,6 +731,8 @@ static const char k_index_html[] =
     "<label>STA SSID</label><input id=\"sta_ssid\" name=\"sta_ssid\" class=\"cfg-input\">"
     "<label>STA PASSWORD</label><input id=\"sta_psk\" name=\"sta_psk\" type=\"password\" class=\"cfg-input\">"
     "<label>WEB PORT</label><input id=\"web_port\" name=\"web_port\" type=\"number\" class=\"cfg-input\">"
+    "<label>SERVER URL</label><input id=\"server_url\" name=\"server_url\" class=\"cfg-input\">"
+    "<label>POLL INTERVAL (SEC)</label><input id=\"poll_interval_sec\" name=\"poll_interval_sec\" type=\"number\" min=\"1\" class=\"cfg-input\">"
     "<label>WIFI BOOT MODE</label><select id=\"wifi_boot\" name=\"wifi_boot\" class=\"cfg-input\" style=\"background:black;\">"
     "<option value=\"sta\">STA (AUTO CONNECT)</option><option value=\"ap\">AP (SETUP MODE)</option></select>"
     "<button type=\"submit\" class=\"btn btn-green\">APPLY SETTINGS</button><div id=\"saveMsg\"></div>"
@@ -786,7 +808,9 @@ static const char k_index_html[] =
     "document.getElementById('valUptime').textContent=Math.floor(j.uptime_s/60)+'m '+j.uptime_s%60+'s';"
     "document.getElementById('valSd').textContent=j.sd_mounted?'MOUNTED':'UNMOUNTED';"
     "if(!filled){document.getElementById('device_name').value=j.dev_name||'';document.getElementById('sta_ssid').value=j.ssid||'';"
-    "document.getElementById('sta_psk').value=j.sta_psk||'';document.getElementById('web_port').value=j.web_port||80;"
+    "document.getElementById('sta_psk').value=j.sta_psk||'';document.getElementById('web_port').value=j.web_port||8080;"
+    "document.getElementById('server_url').value=j.server_url||'';"
+    "document.getElementById('poll_interval_sec').value=j.poll_interval_sec||5;"
     "document.getElementById('wifi_boot').value=(j.wifi_boot||'ap').toLowerCase();filled=true;}"
     "}catch(e){console.error(e);}}setInterval(updateStatus,2000);updateStatus();"
     "document.getElementById('cfgForm').onsubmit=async(e)=>{e.preventDefault();const msg=document.getElementById('saveMsg');"
@@ -891,7 +915,7 @@ static esp_err_t http_root_get(httpd_req_t *req)
 
 static esp_err_t http_status_get(httpd_req_t *req)
 {
-    char resp[768];
+    char resp[1024];
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
     bool mounted = sdcard_is_mounted();
 
@@ -899,14 +923,18 @@ static esp_err_t http_status_get(httpd_req_t *req)
     char ssid[CONFIG_STA_SSID_LEN];
     char psk[CONFIG_STA_PSK_LEN];
     char dev_name[CONFIG_DEV_NAME_LEN];
+    char server_url[CONFIG_SERVER_URL_LEN];
     uint16_t web_port = 8080;
+    int poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
     uint8_t boot_mode = WIFI_BOOT_AP;
     cfg_lock();
     json_sanitize(last_ip, sizeof(last_ip), s_cfg.last_sta_ip);
     json_sanitize(ssid, sizeof(ssid), s_cfg.sta_ssid);
     json_sanitize(psk, sizeof(psk), s_cfg.sta_psk);
     json_sanitize(dev_name, sizeof(dev_name), s_cfg.dev_name);
+    json_sanitize(server_url, sizeof(server_url), s_cfg.server_url);
     web_port = s_cfg.web_port ? s_cfg.web_port : 8080;
+    poll_interval_sec = s_cfg.poll_interval_sec > 0 ? s_cfg.poll_interval_sec : CONFIG_POLL_INTERVAL_DEFAULT;
     boot_mode = s_cfg.wifi_boot_mode;
     cfg_unlock();
 
@@ -946,7 +974,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
              "\"sd_mounted\":%s,\"sta_connected\":%s,\"sta_connecting\":%s,"
              "\"sta_ip\":\"%s\",\"sta_error\":\"%s\",\"ssid\":\"%s\",\"sta_psk\":\"%s\","
              "\"rssi\":%d,\"dev_name\":\"%s\",\"mdns_name\":\"%s\",\"web_port\":%u,"
-             "\"wifi_boot\":\"%s\"}",
+             "\"server_url\":\"%s\",\"poll_interval_sec\":%d,\"wifi_boot\":\"%s\"}",
              mode,
              s_active ? s_ap_ssid : "",
              s_active ? s_ap_ip : "",
@@ -965,6 +993,8 @@ static esp_err_t http_status_get(httpd_req_t *req)
              dev_name,
              mdns_name,
              (unsigned)web_port,
+             server_url,
+             poll_interval_sec,
              boot_str);
 
     httpd_resp_set_type(req, "application/json");
@@ -975,13 +1005,13 @@ static esp_err_t http_status_get(httpd_req_t *req)
 static esp_err_t http_config_post(httpd_req_t *req)
 {
     int total = req->content_len;
-    if (total <= 0 || total > 1024)
+    if (total <= 0 || total > 1536)
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid size");
         return ESP_FAIL;
     }
 
-    char body[1024];
+    char body[1536];
     int received = 0;
     while (received < total)
     {
@@ -1157,4 +1187,27 @@ esp_err_t setup_mode_autostart(void)
 bool setup_mode_is_active(void)
 {
     return s_active;
+}
+
+bool setup_mode_is_sta_connected(void)
+{
+    bool connected = false;
+    state_lock();
+    connected = s_sta_connected;
+    state_unlock();
+    return connected;
+}
+
+esp_err_t setup_mode_get_sta_ip(char *out, size_t out_len)
+{
+    if (!out || out_len == 0)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    state_lock();
+    strncpy(out, s_sta_ip, out_len);
+    state_unlock();
+    out[out_len - 1] = '\0';
+    return ESP_OK;
 }
