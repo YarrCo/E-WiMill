@@ -1,6 +1,6 @@
 #pragma once
 
-// SPI wiring for SD card (SDSPI mode)
+// SDMMC 1-bit wiring for SD card (via GPIO matrix)
 #define WIMILL_PIN_SD_CS   10
 #define WIMILL_PIN_SD_MOSI 11
 #define WIMILL_PIN_SD_SCK  12
@@ -10,7 +10,7 @@
 #define WIMILL_UART_BAUD 115200
 
 // Setup mode button (active-low)
-#define WIMILL_PIN_SETUP_BTN 21
+#define WIMILL_PIN_SETUP_BTN 4
 
 // Mount point for the FATFS
 #define WIMILL_SD_MOUNT_POINT "/sdcard"
@@ -26,6 +26,6 @@
 // SD self-test buffer size (bytes)
 #define WIMILL_SDTEST_BUF_SZ 16384
 
-// RGB LED (WS2812/NeoPixel) on GPIO48 (optional, fail-safe if absent)
-#define WIMILL_RGB_GPIO 48
+// Onboard RGB LED (WS2812/NeoPixel) on ESP32-S3-Zero
+#define WIMILL_RGB_GPIO 21
 #define WIMILL_RGB_COUNT 1

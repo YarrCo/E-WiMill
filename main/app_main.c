@@ -15,12 +15,42 @@
 #include "wimill_pins.h"
 
 #define TAG "APP"
+#define STARTUP_TASK_STACK 12288
+#define STARTUP_TASK_PRIO 5
 
 static void setup_button_cb(void *ctx)
 {
     (void)ctx;
     ESP_LOGI(TAG, "Setup button long-press detected");
     setup_mode_start();
+}
+
+static void startup_task(void *ctx)
+{
+    (void)ctx;
+
+    esp_err_t err = server_client_prepare_boot_snapshot();
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Boot file snapshot failed: %s", esp_err_to_name(err));
+    }
+
+    err = msc_init();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "MSC init failed: %s", esp_err_to_name(err));
+        led_status_set(LED_STATE_ERROR);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    err = server_client_start();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Server client start failed: %s", esp_err_to_name(err));
+    }
+
+    vTaskDelete(NULL);
 }
 
 void app_main(void)
@@ -32,9 +62,10 @@ void app_main(void)
     esp_log_level_set("sdmmc_cmd", ESP_LOG_ERROR);
     esp_log_level_set("sdmmc_init", ESP_LOG_ERROR);
 
-    ESP_LOGI(TAG, "E-WiMill MSC debug build: raw SDSPI + manual MSC callbacks");
-    ESP_LOGI(TAG, "SPI pins - CS:%d SCK:%d MOSI:%d MISO:%d", WIMILL_PIN_SD_CS, WIMILL_PIN_SD_SCK,
+    ESP_LOGI(TAG, "E-WiMill Zero port: SDMMC 1-bit + USB MSC + server client");
+    ESP_LOGI(TAG, "SDMMC pins - DAT3:%d CLK:%d CMD:%d D0:%d", WIMILL_PIN_SD_CS, WIMILL_PIN_SD_SCK,
              WIMILL_PIN_SD_MOSI, WIMILL_PIN_SD_MISO);
+    ESP_LOGI(TAG, "Setup button GPIO%d, RGB GPIO%d", WIMILL_PIN_SETUP_BTN, WIMILL_RGB_GPIO);
     ESP_LOGI(TAG, "SD freq: %u kHz", WIMILL_SD_FREQ_KHZ_DEFAULT);
 
     esp_err_t err = nvs_flash_init();
@@ -64,30 +95,17 @@ void app_main(void)
         ESP_LOGE(TAG, "Button init failed: %s", esp_err_to_name(err));
     }
 
-    err = server_client_prepare_boot_snapshot();
-    if (err != ESP_OK)
-    {
-        ESP_LOGW(TAG, "Boot file snapshot failed: %s", esp_err_to_name(err));
-    }
-
-    err = msc_init();
-    if (err != ESP_OK)
-    {
-        ESP_LOGE(TAG, "MSC init failed: %s", esp_err_to_name(err));
-        led_status_set(LED_STATE_ERROR);
-        return;
-    }
-
     err = cli_start();
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "CLI start failed: %s", esp_err_to_name(err));
     }
 
-    err = server_client_start();
-    if (err != ESP_OK)
+    if (xTaskCreate(startup_task, "startup_task", STARTUP_TASK_STACK, NULL,
+                    STARTUP_TASK_PRIO, NULL) != pdPASS)
     {
-        ESP_LOGE(TAG, "Server client start failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "Failed to create startup task");
+        led_status_set(LED_STATE_ERROR);
     }
 
     while (true)
