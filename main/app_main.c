@@ -22,6 +22,13 @@ static void setup_button_cb(void *ctx)
 {
     (void)ctx;
     ESP_LOGI(TAG, "Setup button long-press detected");
+    if (setup_mode_is_active()) {
+        esp_err_t err = setup_mode_request_sta_restart();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Setup exit to STA failed: %s", esp_err_to_name(err));
+        }
+        return;
+    }
     setup_mode_start();
 }
 

@@ -52,6 +52,7 @@ static char s_mdns_name[32] = {0};
 static int s_sta_rssi = 0;
 static esp_timer_handle_t s_sta_timer = NULL;
 static esp_timer_handle_t s_apply_timer = NULL;
+static esp_timer_handle_t s_reboot_timer = NULL;
 static wimill_config_t s_cfg;
 static SemaphoreHandle_t s_cfg_mutex = NULL;
 static SemaphoreHandle_t s_state_mutex = NULL;
@@ -61,6 +62,30 @@ static bool start_sta_connect_async(void);
 static void schedule_sta_connect(void);
 static esp_err_t setup_wifi_init_base(void);
 static esp_err_t setup_sta_only_start(void);
+
+static void reboot_timer_cb(void *arg)
+{
+    (void)arg;
+    esp_restart();
+}
+
+static esp_err_t schedule_reboot_ms(uint32_t delay_ms)
+{
+    if (!s_reboot_timer)
+    {
+        const esp_timer_create_args_t args = {
+            .callback = reboot_timer_cb,
+            .name = "setup_reboot",
+            .skip_unhandled_events = true,
+        };
+        esp_err_t err = esp_timer_create(&args, &s_reboot_timer);
+        if (err != ESP_OK)
+            return err;
+    }
+
+    esp_timer_stop(s_reboot_timer);
+    return esp_timer_start_once(s_reboot_timer, (uint64_t)delay_ms * 1000ULL);
+}
 
 // --- HELPER FUNCTIONS ---
 
@@ -528,6 +553,29 @@ static void schedule_sta_connect(void)
     esp_timer_start_once(s_apply_timer, 200 * 1000ULL);
 }
 
+esp_err_t setup_mode_request_sta_restart(void)
+{
+    esp_err_t err = ESP_OK;
+    bool has_ssid = false;
+
+    cfg_lock();
+    has_ssid = (s_cfg.sta_ssid[0] != '\0');
+    if (has_ssid)
+    {
+        s_cfg.wifi_boot_mode = WIFI_BOOT_STA;
+        err = config_save(&s_cfg);
+    }
+    cfg_unlock();
+
+    if (!has_ssid)
+        return ESP_ERR_INVALID_STATE;
+    if (err != ESP_OK)
+        return err;
+
+    ESP_LOGI(TAG, "Restarting into STA mode");
+    return schedule_reboot_ms(500);
+}
+
 static void url_decode(char *dst, size_t dst_len, const char *src)
 {
     size_t di = 0, si = 0;
@@ -815,7 +863,7 @@ static const char k_index_html[] =
     "}catch(e){console.error(e);}}setInterval(updateStatus,2000);updateStatus();"
     "document.getElementById('cfgForm').onsubmit=async(e)=>{e.preventDefault();const msg=document.getElementById('saveMsg');"
     "msg.textContent='SAVING...';const fd=new FormData(e.target);const r=await fetch('/api/config',{method:'POST',body:new URLSearchParams(fd)});"
-    "const j=await r.json();msg.textContent=j.ok?'SAVED. CONNECTING...':'ERROR: '+j.error;};"
+    "const j=await r.json();msg.textContent=j.ok?(j.reboot?'SAVED. REBOOTING...':'SAVED. CONNECTING...'):'ERROR: '+j.error;};"
     "async function usbAction(act){await fetch('/api/usb/'+act,{method:'POST'});updateStatus();}"
     "async function refreshFiles(){const r=await fetch('/api/fs/list?path='+encodeURIComponent(currentPath));"
     "const j=await r.json();currentPath=j.path||'/';document.getElementById('fsPath').textContent=currentPath;"
@@ -1028,13 +1076,19 @@ static esp_err_t http_config_post(httpd_req_t *req)
     char err[32] = {0};
     bool ok = apply_config_form(body, err, sizeof(err));
     bool has_ssid = false;
+    bool reboot_required = false;
+    uint8_t boot_mode = WIFI_BOOT_AP;
     cfg_lock();
     has_ssid = (s_cfg.sta_ssid[0] != '\0');
+    boot_mode = s_cfg.wifi_boot_mode;
     cfg_unlock();
     httpd_resp_set_type(req, "application/json");
     if (ok)
     {
-        httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+        reboot_required = has_ssid && (boot_mode == WIFI_BOOT_STA);
+        httpd_resp_send(req,
+                        reboot_required ? "{\"ok\":true,\"reboot\":true}" : "{\"ok\":true,\"reboot\":false}",
+                        HTTPD_RESP_USE_STRLEN);
     }
     else
     {
@@ -1042,7 +1096,11 @@ static esp_err_t http_config_post(httpd_req_t *req)
         snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", err[0] ? err : "failed");
         httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
     }
-    if (ok && has_ssid)
+    if (ok && reboot_required)
+    {
+        schedule_reboot_ms(500);
+    }
+    else if (ok && has_ssid)
     {
         schedule_sta_connect();
     }
