@@ -99,6 +99,11 @@ static void normalize_runtime_config(wimill_config_t *cfg)
     }
 }
 
+static bool server_client_enabled(const wimill_config_t *cfg)
+{
+    return cfg && cfg->server_enabled != 0;
+}
+
 static bool has_valid_sta_ip(void)
 {
     char ip[16] = {0};
@@ -427,8 +432,11 @@ static esp_err_t download_to_sd(const wimill_config_t *cfg, const char *file_nam
     char url_path[SERVER_PATH_BUF_LEN];
     char full_path[SERVER_SCAN_PATH_LEN];
     char tmp_path[SERVER_SCAN_PATH_LEN];
+    char bak_path[SERVER_SCAN_PATH_LEN];
     struct stat st;
     esp_err_t err = ESP_FAIL;
+    bool target_exists = false;
+    bool backup_made = false;
 
     if (!cfg || !file_name || !safe_file_name(file_name)) {
         return ESP_ERR_INVALID_ARG;
@@ -449,10 +457,17 @@ static esp_err_t download_to_sd(const wimill_config_t *cfg, const char *file_nam
     if (append_suffix(tmp_path, sizeof(tmp_path), full_path, ".part") != ESP_OK) {
         return ESP_ERR_INVALID_SIZE;
     }
+    if (append_suffix(bak_path, sizeof(bak_path), full_path, ".bak") != ESP_OK) {
+        return ESP_ERR_INVALID_SIZE;
+    }
 
     unlink(tmp_path);
-    if (stat(full_path, &st) == 0 && !S_ISDIR(st.st_mode)) {
-        unlink(full_path);
+    unlink(bak_path);
+    if (stat(full_path, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        target_exists = true;
     }
 
     fp = fopen(tmp_path, "wb");
@@ -521,9 +536,22 @@ cleanup:
         free(buf);
     }
     if (err == ESP_OK) {
+        if (target_exists) {
+            if (rename(full_path, bak_path) != 0) {
+                unlink(tmp_path);
+                return ESP_FAIL;
+            }
+            backup_made = true;
+        }
         if (rename(tmp_path, full_path) != 0) {
+            if (backup_made) {
+                rename(bak_path, full_path);
+            }
             unlink(tmp_path);
             return ESP_FAIL;
+        }
+        if (backup_made) {
+            unlink(bak_path);
         }
         refresh_space_cache();
         return ESP_OK;
@@ -1005,6 +1033,16 @@ static void finish_job_done(const char *message)
 esp_err_t server_client_prepare_boot_snapshot(void)
 {
     esp_err_t err = ESP_OK;
+    wimill_config_t cfg;
+
+    if (config_load(&cfg) != ESP_OK) {
+        config_load_defaults(&cfg);
+    }
+    normalize_runtime_config(&cfg);
+    if (!server_client_enabled(&cfg)) {
+        ESP_LOGI(TAG, "Server client disabled; skipping boot snapshot");
+        return ESP_OK;
+    }
 
     if (sdcard_is_mounted()) {
         return ESP_OK;
@@ -1259,7 +1297,17 @@ static void server_client_task(void *arg)
 
 esp_err_t server_client_start(void)
 {
+    wimill_config_t cfg;
+
     if (s_server_task) {
+        return ESP_OK;
+    }
+    if (config_load(&cfg) != ESP_OK) {
+        config_load_defaults(&cfg);
+    }
+    normalize_runtime_config(&cfg);
+    if (!server_client_enabled(&cfg)) {
+        ESP_LOGI(TAG, "Server client disabled in config");
         return ESP_OK;
     }
 

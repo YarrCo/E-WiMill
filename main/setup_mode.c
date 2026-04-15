@@ -275,6 +275,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     {
         wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
         char err[32];
+        bool has_ssid = false;
         snprintf(err, sizeof(err), "reason:%d", (int)disc->reason);
         set_sta_error(err);
         state_lock();
@@ -287,6 +288,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         if (s_sta_only_mode)
         {
             led_status_set_wifi(false);
+            cfg_lock();
+            has_ssid = (s_cfg.sta_ssid[0] != '\0');
+            cfg_unlock();
+            if (has_ssid && !start_sta_connect_async())
+            {
+                ESP_LOGW(TAG, "STA reconnect already pending");
+            }
             return;
         }
         if (s_ap_cfg_valid)
@@ -649,6 +657,13 @@ static bool apply_config_form(const char *body, char *err, size_t err_len)
             else
                 next.poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
         }
+        else if (strcmp(key, "server_enabled") == 0)
+        {
+            if (strcmp(val, "0") == 0 || strcmp(val, "false") == 0 || strcmp(val, "off") == 0)
+                next.server_enabled = 0;
+            else
+                next.server_enabled = 1;
+        }
         else if (strcmp(key, "wifi_boot") == 0)
         {
             if (strcmp(val, "sta") == 0)
@@ -780,6 +795,8 @@ static const char k_index_html[] =
     "<label>STA PASSWORD</label><input id=\"sta_psk\" name=\"sta_psk\" type=\"password\" class=\"cfg-input\">"
     "<label>WEB PORT</label><input id=\"web_port\" name=\"web_port\" type=\"number\" class=\"cfg-input\">"
     "<label>SERVER URL</label><input id=\"server_url\" name=\"server_url\" class=\"cfg-input\">"
+    "<label>SERVER CLIENT</label><select id=\"server_enabled\" name=\"server_enabled\" class=\"cfg-input\" style=\"background:black;\">"
+    "<option value=\"1\">ENABLED</option><option value=\"0\">DISABLED</option></select>"
     "<label>POLL INTERVAL (SEC)</label><input id=\"poll_interval_sec\" name=\"poll_interval_sec\" type=\"number\" min=\"1\" class=\"cfg-input\">"
     "<label>WIFI BOOT MODE</label><select id=\"wifi_boot\" name=\"wifi_boot\" class=\"cfg-input\" style=\"background:black;\">"
     "<option value=\"sta\">STA (AUTO CONNECT)</option><option value=\"ap\">AP (SETUP MODE)</option></select>"
@@ -858,6 +875,7 @@ static const char k_index_html[] =
     "if(!filled){document.getElementById('device_name').value=j.dev_name||'';document.getElementById('sta_ssid').value=j.ssid||'';"
     "document.getElementById('sta_psk').value=j.sta_psk||'';document.getElementById('web_port').value=j.web_port||8080;"
     "document.getElementById('server_url').value=j.server_url||'';"
+    "document.getElementById('server_enabled').value=(j.server_enabled===false||j.server_enabled===0)?'0':'1';"
     "document.getElementById('poll_interval_sec').value=j.poll_interval_sec||5;"
     "document.getElementById('wifi_boot').value=(j.wifi_boot||'ap').toLowerCase();filled=true;}"
     "}catch(e){console.error(e);}}setInterval(updateStatus,2000);updateStatus();"
@@ -974,6 +992,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
     char server_url[CONFIG_SERVER_URL_LEN];
     uint16_t web_port = 8080;
     int poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
+    bool server_enabled = true;
     uint8_t boot_mode = WIFI_BOOT_AP;
     cfg_lock();
     json_sanitize(last_ip, sizeof(last_ip), s_cfg.last_sta_ip);
@@ -983,6 +1002,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
     json_sanitize(server_url, sizeof(server_url), s_cfg.server_url);
     web_port = s_cfg.web_port ? s_cfg.web_port : 8080;
     poll_interval_sec = s_cfg.poll_interval_sec > 0 ? s_cfg.poll_interval_sec : CONFIG_POLL_INTERVAL_DEFAULT;
+    server_enabled = s_cfg.server_enabled != 0;
     boot_mode = s_cfg.wifi_boot_mode;
     cfg_unlock();
 
@@ -1022,7 +1042,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
              "\"sd_mounted\":%s,\"sta_connected\":%s,\"sta_connecting\":%s,"
              "\"sta_ip\":\"%s\",\"sta_error\":\"%s\",\"ssid\":\"%s\",\"sta_psk\":\"%s\","
              "\"rssi\":%d,\"dev_name\":\"%s\",\"mdns_name\":\"%s\",\"web_port\":%u,"
-             "\"server_url\":\"%s\",\"poll_interval_sec\":%d,\"wifi_boot\":\"%s\"}",
+             "\"server_url\":\"%s\",\"server_enabled\":%s,\"poll_interval_sec\":%d,\"wifi_boot\":\"%s\"}",
              mode,
              s_active ? s_ap_ssid : "",
              s_active ? s_ap_ip : "",
@@ -1042,6 +1062,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
              mdns_name,
              (unsigned)web_port,
              server_url,
+             server_enabled ? "true" : "false",
              poll_interval_sec,
              boot_str);
 

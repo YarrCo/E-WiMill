@@ -26,6 +26,7 @@ typedef struct {
     char last_sta_ip[CONFIG_LAST_IP_LEN];
     char server_url[CONFIG_SERVER_URL_LEN];
     int poll_interval_sec;
+    uint8_t server_enabled;
     uint8_t wifi_boot_mode;
 } wimill_config_t;
 

@@ -33,6 +33,7 @@ void config_load_defaults(wimill_config_t *cfg)
     copy_str(cfg->server_url, sizeof(cfg->server_url), CONFIG_SERVER_URL_DEFAULT);
     cfg->web_port = 8080;
     cfg->poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
+    cfg->server_enabled = 1;
     cfg->wifi_boot_mode = WIFI_BOOT_AP;
 }
 
@@ -88,6 +89,15 @@ esp_err_t config_load(wimill_config_t *cfg)
     }
     err = read_str(nvs, "server_url", cfg->server_url, sizeof(cfg->server_url));
     if (err != ESP_OK) {
+        nvs_close(nvs);
+        return err;
+    }
+
+    uint8_t server_enabled = cfg->server_enabled;
+    err = nvs_get_u8(nvs, "server_en", &server_enabled);
+    if (err == ESP_OK) {
+        cfg->server_enabled = server_enabled ? 1 : 0;
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
         nvs_close(nvs);
         return err;
     }
@@ -150,6 +160,7 @@ esp_err_t config_save(const wimill_config_t *cfg)
     if (err == ESP_OK) err = nvs_set_str(nvs, "sta_psk", cfg->sta_psk);
     if (err == ESP_OK) err = nvs_set_str(nvs, "last_sta_ip", cfg->last_sta_ip);
     if (err == ESP_OK) err = nvs_set_str(nvs, "server_url", cfg->server_url);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "server_en", cfg->server_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "wifi_boot", cfg->wifi_boot_mode);
     if (err == ESP_OK) err = nvs_set_u16(nvs, "web_port", cfg->web_port);
     if (err == ESP_OK) err = nvs_set_i32(nvs, "poll_sec", cfg->poll_interval_sec);

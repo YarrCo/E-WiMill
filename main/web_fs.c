@@ -627,6 +627,43 @@ static bool build_suffix_path(const char *path, const char *suffix, char *out, s
     return true;
 }
 
+static esp_err_t replace_file_from_temp(const char *tmp_path, const char *full_path, bool target_exists)
+{
+    char bak_path[MAX_PATH_LEN] = {0};
+    bool backup_made = false;
+
+    if (!tmp_path || !full_path)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (target_exists)
+    {
+        if (!build_suffix_path(full_path, ".bak", bak_path, sizeof(bak_path)))
+        {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        unlink(bak_path);
+        if (rename(full_path, bak_path) != 0)
+        {
+            return ESP_FAIL;
+        }
+        backup_made = true;
+    }
+    if (rename(tmp_path, full_path) != 0)
+    {
+        if (backup_made)
+        {
+            rename(bak_path, full_path);
+        }
+        return ESP_FAIL;
+    }
+    if (backup_made)
+    {
+        unlink(bak_path);
+    }
+    return ESP_OK;
+}
+
 static char *download_alloc_buf(size_t *out_size)
 {
     char *buf = heap_caps_malloc(DOWNLOAD_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -991,6 +1028,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
     FILE *fp = NULL;
     bool ctx_started = false;
     bool upload_ok = false;
+    bool target_exists = false;
 
     bool recv_fallback = false;
     bool work_fallback = false;
@@ -1137,11 +1175,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                     send_json_error(req, "409 Conflict", "{\"error\":\"FILE_EXISTS\"}");
                     goto cleanup;
                 }
-                if (unlink(full_path) != 0)
-                {
-                    send_json_error(req, "500 Internal Server Error", "{\"error\":\"DELETE_FAIL\"}");
-                    goto cleanup;
-                }
+                target_exists = true;
             }
 
             if (!build_suffix_path(full_path, ".part", tmp_path, sizeof(tmp_path)))
@@ -1303,7 +1337,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                 goto cleanup;
             }
 
-            if (rename(tmp_path, full_path) != 0)
+            if (replace_file_from_temp(tmp_path, full_path, target_exists) != ESP_OK)
             {
                 send_json_error(req, "500 Internal Server Error", "{\"error\":\"RENAME_FAIL\"}");
                 goto cleanup;
@@ -1364,6 +1398,7 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
     FILE *fp = NULL;
     bool ctx_started = false;
     bool upload_ok = false;
+    bool target_exists = false;
 
     bool recv_fallback = false;
     uint8_t *recv_buf = upload_alloc_buf(UPLOAD_RECV_BUF_SIZE, s_upload_recv_fallback, &recv_fallback);
@@ -1420,11 +1455,7 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
             send_json_error(req, "409 Conflict", "{\"error\":\"FILE_EXISTS\"}");
             goto cleanup;
         }
-        if (unlink(full_path) != 0)
-        {
-            send_json_error(req, "500 Internal Server Error", "{\"error\":\"DELETE_FAIL\"}");
-            goto cleanup;
-        }
+        target_exists = true;
     }
 
     char tmp_path[MAX_PATH_LEN] = {0};
@@ -1489,7 +1520,7 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
         send_json_error(req, "500 Internal Server Error", "{\"error\":\"WRITE_FAIL\"}");
         goto cleanup;
     }
-    if (rename(tmp_path, full_path) != 0)
+    if (replace_file_from_temp(tmp_path, full_path, target_exists) != ESP_OK)
     {
         send_json_error(req, "500 Internal Server Error", "{\"error\":\"RENAME_FAIL\"}");
         goto cleanup;
