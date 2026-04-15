@@ -34,11 +34,12 @@
 #define UPLOAD_RINGBUF_SIZE_DEFAULT (512 * 1024)
 #define UPLOAD_RINGBUF_SIZE_FALLBACK (256 * 1024)
 #define UPLOAD_LOG_INTERVAL_US 1000000
+#define UPLOAD_IDLE_TIMEOUT_US (8 * 1000000ULL)
 #define UPLOAD_WRITER_STACK 8192
 #define UPLOAD_WRITER_PRIO 5
-#define MAX_QUERY_LEN 128
+#define MAX_QUERY_LEN 512
 #define MAX_PATH_LEN 256
-#define MAX_NAME_LEN 96
+#define MAX_NAME_LEN 128
 #define MAX_BODY_LEN 512
 
 static SemaphoreHandle_t s_fileop_mutex = NULL;
@@ -735,14 +736,18 @@ static bool get_query_value(httpd_req_t *req, const char *key, char *out, size_t
     {
         return false;
     }
-    char raw[MAX_NAME_LEN] = {0};
+    char raw[MAX_QUERY_LEN] = {0};
     if (httpd_query_key_value(query, key, raw, sizeof(raw)) != ESP_OK)
     {
         return false;
     }
-    char decoded[MAX_NAME_LEN];
+    char decoded[MAX_QUERY_LEN];
     url_decode(decoded, sizeof(decoded), raw);
     if (decoded[0] == '\0')
+    {
+        return false;
+    }
+    if (strlen(decoded) + 1 > out_len)
     {
         return false;
     }
@@ -1094,6 +1099,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
     size_t marker_len = 0;
     char *tail = s_upload_tail;
     size_t tail_len = 0;
+    int64_t last_data_us = esp_timer_get_time();
 
     int remaining = req->content_len;
     int r = 0;
@@ -1105,6 +1111,11 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
         int64_t t1 = esp_timer_get_time();
         if (r == HTTPD_SOCK_ERR_TIMEOUT)
         {
+            if ((t1 - last_data_us) >= (int64_t)UPLOAD_IDLE_TIMEOUT_US)
+            {
+                send_json_error(req, "408 Request Timeout", "{\"error\":\"RECV_TIMEOUT\"}");
+                goto cleanup;
+            }
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
@@ -1114,6 +1125,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
             goto cleanup;
         }
         remaining -= r;
+        last_data_us = t1;
         upload_stats_add_recv(&ctx, (uint32_t)r, (uint64_t)(t1 - t0));
         upload_stats_log(&ctx, t1, false);
 
@@ -1231,6 +1243,11 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                     int64_t rt1 = esp_timer_get_time();
                     if (r == HTTPD_SOCK_ERR_TIMEOUT)
                     {
+                        if ((rt1 - last_data_us) >= (int64_t)UPLOAD_IDLE_TIMEOUT_US)
+                        {
+                            send_json_error(req, "408 Request Timeout", "{\"error\":\"RECV_TIMEOUT\"}");
+                            goto cleanup;
+                        }
                         vTaskDelay(pdMS_TO_TICKS(10));
                         r = 0;
                         continue;
@@ -1241,6 +1258,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                         goto cleanup;
                     }
                     remaining -= r;
+                    last_data_us = rt1;
                     upload_stats_add_recv(&ctx, (uint32_t)r, (uint64_t)(rt1 - rt0));
                     upload_stats_log(&ctx, rt1, false);
                 }
@@ -1317,6 +1335,11 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                 int64_t rt1 = esp_timer_get_time();
                 if (d == HTTPD_SOCK_ERR_TIMEOUT)
                 {
+                    if ((rt1 - last_data_us) >= (int64_t)UPLOAD_IDLE_TIMEOUT_US)
+                    {
+                        send_json_error(req, "408 Request Timeout", "{\"error\":\"RECV_TIMEOUT\"}");
+                        goto cleanup;
+                    }
                     vTaskDelay(pdMS_TO_TICKS(10));
                     continue;
                 }
@@ -1325,6 +1348,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                     break;
                 }
                 remaining -= d;
+                last_data_us = rt1;
                 upload_stats_add_recv(&ctx, (uint32_t)d, (uint64_t)(rt1 - rt0));
                 upload_stats_log(&ctx, rt1, false);
             }
@@ -1459,6 +1483,7 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
     }
 
     char tmp_path[MAX_PATH_LEN] = {0};
+    int64_t last_data_us = esp_timer_get_time();
     if (!build_suffix_path(full_path, ".part", tmp_path, sizeof(tmp_path)))
     {
         send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_TOO_LONG\"}");
@@ -1495,6 +1520,11 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
         int64_t t1 = esp_timer_get_time();
         if (r == HTTPD_SOCK_ERR_TIMEOUT)
         {
+            if ((t1 - last_data_us) >= (int64_t)UPLOAD_IDLE_TIMEOUT_US)
+            {
+                send_json_error(req, "408 Request Timeout", "{\"error\":\"RECV_TIMEOUT\"}");
+                goto cleanup;
+            }
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
@@ -1504,6 +1534,7 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
             goto cleanup;
         }
         remaining -= r;
+        last_data_us = t1;
         upload_stats_add_recv(&ctx, (uint32_t)r, (uint64_t)(t1 - t0));
         upload_stats_log(&ctx, t1, false);
         if (!upload_ringbuf_send(&ctx, recv_buf, (size_t)r))

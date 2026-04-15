@@ -1,0 +1,119 @@
+ESP32-S3-Zero production findings and fixes
+Updated: 2026-04-15
+
+Branch:
+debug/esp32-s3-zero-client-v1
+
+Context:
+These notes capture issues found during real-world testing of the ESP32-S3-Zero port
+and the fixes that were implemented in firmware.
+
+1. File overwrite could delete the old file before the new file was safely written
+Symptoms:
+- Upload with overwrite could remove the existing file.
+- If the upload failed, the old file was gone and the new file did not appear.
+- Similar risk existed in server-side download-to-SD replacement flow.
+
+Root cause:
+- The code unlinked the destination file before the new temporary file had been
+  fully written and renamed into place.
+
+Fix:
+- Reworked replacement logic to write into .part first.
+- If the destination already exists, it is temporarily renamed to .bak.
+- The new file is moved into place only after successful write completion.
+- If rename fails, the previous file is restored from .bak.
+
+Files:
+- main/web_fs.c
+- main/server_client.c
+
+2. No easy way to isolate server-client behavior during field testing
+Symptoms:
+- Hard to separate transport/server issues from SD, MSC, web UI or Wi-Fi issues.
+
+Fix:
+- Added a runtime configuration option to enable/disable the server client.
+- The setting is stored in NVS and exposed in the setup web UI.
+- Boot snapshot and background server task are skipped when the client is disabled.
+
+Files:
+- main/config_store.h
+- main/config_store.c
+- main/setup_mode.c
+- main/server_client.c
+
+3. Device did not reconnect automatically after Wi-Fi loss in STA mode
+Symptoms:
+- With weak signal the device could disappear from the network.
+- LED switched to red blinking and the device stayed offline until reboot.
+
+Root cause:
+- On WIFI_EVENT_STA_DISCONNECTED in STA-only mode, firmware only updated LED state
+  and did not schedule a reconnect.
+
+Fix:
+- Added reconnect scheduling in STA-only mode when saved SSID is present.
+
+Files:
+- main/setup_mode.c
+
+4. Upload failures were not visible enough in the web UI
+Symptoms:
+- After upload failure, the old file could remain in place and the operator might
+  accidentally start the old program.
+- Multipart fallback path could look successful even when the server returned an error.
+
+Fix:
+- Added explicit upload error reporting in the web UI.
+- UI now parses JSON error payloads and shows specific messages.
+- Multipart fallback now also checks HTTP status before treating upload as success.
+
+Files:
+- main/setup_mode.c
+
+5. Upload could get stuck after Wi-Fi loss and subsequent uploads failed with NO_MEM
+Symptoms:
+- During a large upload, temporary Wi-Fi loss could be followed by NO_MEM.
+- After that, even a new upload attempt could fail until the stuck request was cleared.
+
+Root cause:
+- Upload receive loops kept retrying forever on HTTPD_SOCK_ERR_TIMEOUT.
+- A broken request could keep buffers and ringbuffer resources occupied for too long.
+- Browser-side retry behavior could also create an overlapping second attempt.
+
+Fix:
+- Added upload idle timeout handling for raw and multipart receive loops.
+- Timed-out uploads now terminate with RECV_TIMEOUT and release resources.
+- Browser no longer auto-falls back to multipart after generic network failure.
+- Fallback remains only for unsupported raw-upload cases.
+
+Files:
+- main/web_fs.c
+- main/setup_mode.c
+
+6. Large-file upload could fail with NO_NAME and progress bar could run twice
+Symptoms:
+- Large file example: around 1.5 MB.
+- Progress bar could go from 0 to 100 twice.
+- Upload sometimes failed with NO_NAME while smaller files uploaded normally.
+
+Root cause:
+- Raw-upload query string buffer was too small.
+- Query parameters such as name/path/mtime could be truncated, making the server
+  fail to read the file name.
+- Earlier this could trigger a fallback attempt, which explained the double progress bar.
+
+Fix:
+- Increased query buffer size.
+- Increased allowed file-name buffer size.
+- Read and decode query values through larger temporary buffers.
+
+Files:
+- main/web_fs.c
+
+Recommended next validation steps:
+1. Re-test large upload with weak Wi-Fi and verify that progress runs once.
+2. Re-test upload interruption and verify that the next upload works immediately.
+3. Re-enable server client and repeat long idle / weak-signal tests.
+4. If web UI still hangs under server traffic, inspect server_client HTTP loop separately.
