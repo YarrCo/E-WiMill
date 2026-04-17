@@ -30,12 +30,13 @@
 #endif
 #define DOWNLOAD_BUF_SIZE (32 * 1024)
 #define DOWNLOAD_BUF_FALLBACK (16 * 1024)
-#define UPLOAD_RECV_BUF_SIZE (32 * 1024)
+#define UPLOAD_RECV_BUF_SIZE (8 * 1024)
 #define UPLOAD_HEADER_SIZE 16384
 #define UPLOAD_TAIL_SIZE 128
 #define UPLOAD_WORK_SIZE (UPLOAD_RECV_BUF_SIZE + UPLOAD_TAIL_SIZE)
-#define UPLOAD_RINGBUF_SIZE_DEFAULT (512 * 1024)
-#define UPLOAD_RINGBUF_SIZE_FALLBACK (256 * 1024)
+#define UPLOAD_RINGBUF_SIZE_DEFAULT (128 * 1024)
+#define UPLOAD_RINGBUF_SIZE_FALLBACK (64 * 1024)
+#define UPLOAD_RINGBUF_SIZE_MIN (32 * 1024)
 #define UPLOAD_LOG_INTERVAL_US 1000000
 #define UPLOAD_IDLE_TIMEOUT_US (8 * 1000000ULL)
 #define UPLOAD_WRITER_STACK 8192
@@ -100,6 +101,22 @@ static void upload_free_buf(uint8_t *buf, bool used_fallback)
     }
 }
 
+static void log_upload_heap(const char *stage)
+{
+    size_t spiram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t spiram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    ESP_LOGW(TAG,
+             "UPLOAD heap stage=%s spiram_free=%u spiram_largest=%u internal_free=%u internal_largest=%u",
+             stage ? stage : "?",
+             (unsigned)spiram_free,
+             (unsigned)spiram_largest,
+             (unsigned)internal_free,
+             (unsigned)internal_largest);
+}
+
 static RingbufHandle_t upload_ringbuf_create(size_t *out_size)
 {
     RingbufHandle_t rb = xRingbufferCreateWithCaps(UPLOAD_RINGBUF_SIZE_DEFAULT,
@@ -124,10 +141,21 @@ static RingbufHandle_t upload_ringbuf_create(size_t *out_size)
         }
         return rb;
     }
-    rb = xRingbufferCreate(UPLOAD_RINGBUF_SIZE_FALLBACK, RINGBUF_TYPE_BYTEBUF);
+    rb = xRingbufferCreateWithCaps(UPLOAD_RINGBUF_SIZE_MIN,
+                                   RINGBUF_TYPE_BYTEBUF,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (rb)
+    {
+        if (out_size)
+        {
+            *out_size = UPLOAD_RINGBUF_SIZE_MIN;
+        }
+        return rb;
+    }
+    rb = xRingbufferCreate(UPLOAD_RINGBUF_SIZE_MIN, RINGBUF_TYPE_BYTEBUF);
     if (out_size)
     {
-        *out_size = rb ? UPLOAD_RINGBUF_SIZE_FALLBACK : 0;
+        *out_size = rb ? UPLOAD_RINGBUF_SIZE_MIN : 0;
     }
     return rb;
 }
@@ -258,11 +286,13 @@ static bool upload_ctx_start(upload_ctx_t *ctx, FILE *fp, size_t *rb_size_out)
     ctx->done_sem = xSemaphoreCreateBinary();
     if (!ctx->done_sem)
     {
+        log_upload_heap("done_sem");
         return false;
     }
     ctx->rb = upload_ringbuf_create(rb_size_out);
     if (!ctx->rb)
     {
+        log_upload_heap("ringbuf");
         vSemaphoreDelete(ctx->done_sem);
         ctx->done_sem = NULL;
         return false;
@@ -270,6 +300,7 @@ static bool upload_ctx_start(upload_ctx_t *ctx, FILE *fp, size_t *rb_size_out)
     if (xTaskCreate(upload_writer_task, "upload_writer", UPLOAD_WRITER_STACK, ctx,
                     UPLOAD_WRITER_PRIO, NULL) != pdPASS)
     {
+        log_upload_heap("writer_task");
         vRingbufferDelete(ctx->rb);
         vSemaphoreDelete(ctx->done_sem);
         ctx->rb = NULL;
@@ -1253,7 +1284,8 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
     uint8_t *work_buf = upload_alloc_buf(UPLOAD_WORK_SIZE, s_upload_work_fallback, &work_fallback);
     if (!recv_buf || !work_buf)
     {
-        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        log_upload_heap("multipart_buffers");
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM_BUFFERS\"}");
         goto cleanup;
     }
 
@@ -1419,7 +1451,7 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
 
             if (!upload_ctx_start(&ctx, fp, NULL))
             {
-                send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+                send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM_CTX\"}");
                 goto cleanup;
             }
             ctx_started = true;
@@ -1640,7 +1672,8 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
     uint8_t *recv_buf = upload_alloc_buf(UPLOAD_RECV_BUF_SIZE, s_upload_recv_fallback, &recv_fallback);
     if (!recv_buf)
     {
-        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        log_upload_heap("raw_recv_buf");
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM_BUFFERS\"}");
         goto cleanup;
     }
 
@@ -1719,7 +1752,7 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
     setvbuf(fp, s_upload_file_buf, _IOFBF, sizeof(s_upload_file_buf));
     if (!upload_ctx_start(&ctx, fp, NULL))
     {
-        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM_CTX\"}");
         goto cleanup;
     }
     ctx_started = true;
