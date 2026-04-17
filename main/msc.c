@@ -15,6 +15,7 @@
 
 #include "led_status.h"
 #include "sdcard.h"
+#include "usb_trace.h"
 #include "wimill_pins.h" // Убедитесь, что этот файл существует и доступен
 
 #define TAG "MSC"
@@ -466,6 +467,7 @@ static esp_err_t msc_disable(void)
 
 esp_err_t msc_init(void)
 {
+    ESP_RETURN_ON_ERROR(usb_trace_init(), TAG, "usb trace init failed");
     sdcard_set_mode(SDCARD_MODE_USB);
     esp_err_t ret = msc_enable();
     if (ret != ESP_OK)
@@ -473,6 +475,7 @@ esp_err_t msc_init(void)
         set_state(MSC_STATE_ERROR);
         return ret;
     }
+    usb_trace_session_begin();
     set_state(MSC_STATE_USB_ATTACHED);
     ESP_LOGI(TAG, "MSC initialized. Blocks: %lu", (unsigned long)s_block_count);
     return ESP_OK;
@@ -518,6 +521,7 @@ esp_err_t msc_attach(void)
     if (msc_enable() != ESP_OK)
         return ESP_FAIL;
 
+    usb_trace_session_begin();
     set_state(MSC_STATE_USB_ATTACHED);
     return ESP_OK;
 }
@@ -531,6 +535,7 @@ esp_err_t msc_detach(void)
         set_state(MSC_STATE_ERROR);
         return ESP_FAIL;
     }
+    usb_trace_session_end();
     sdcard_set_mode(SDCARD_MODE_APP);
     vTaskDelay(pdMS_TO_TICKS(MSC_DETACH_DELAY_MS));
 
@@ -539,6 +544,14 @@ esp_err_t msc_detach(void)
         set_state(MSC_STATE_ERROR);
         return ESP_FAIL;
     }
+
+    char log_path[96];
+    if (usb_trace_save_to_sd(log_path, sizeof(log_path), NULL) != ESP_OK) {
+        ESP_LOGW(TAG, "USB trace save failed after detach");
+    } else {
+        ESP_LOGI(TAG, "USB trace saved to %s", log_path);
+    }
+
     set_state(MSC_STATE_USB_DETACHED);
     return ESP_OK;
 }
@@ -553,12 +566,15 @@ void tud_msc_inquiry_cb(uint8_t lun, uint8_t vendor_id[8], uint8_t product_id[16
     memcpy(vendor_id, "ESP32   ", 8);
     memcpy(product_id, "WiMill Disk     ", 16);
     memcpy(product_rev, "1.0 ", 4);
+    usb_trace_record_inquiry(ESP_OK);
 }
 
 bool tud_msc_test_unit_ready_cb(uint8_t lun)
 {
     (void)lun;
-    return (s_card != NULL);
+    bool ready = (s_card != NULL);
+    usb_trace_record_test_unit_ready(ready ? ESP_OK : ESP_ERR_INVALID_STATE);
+    return ready;
 }
 
 void tud_msc_capacity_cb(uint8_t lun, uint32_t *block_count, uint16_t *block_size)
@@ -566,13 +582,16 @@ void tud_msc_capacity_cb(uint8_t lun, uint32_t *block_count, uint16_t *block_siz
     (void)lun;
     *block_count = s_block_count; // Берем исправленное значение
     *block_size = (uint16_t)s_block_size;
+    usb_trace_record_read_capacity(ESP_OK);
 }
 
 int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize)
 {
     (void)lun;
-    if (!s_card)
+    if (!s_card) {
+        usb_trace_record_read10(lba, offset, bufsize, s_block_size, ESP_ERR_INVALID_STATE);
         return -1;
+    }
     lock_io();
     esp_err_t ret = ESP_OK;
     bool fast = (offset == 0 && (bufsize % s_block_size) == 0);
@@ -599,6 +618,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buff
     }
     unlock_io();
     stats_record_read(bufsize, fast);
+    usb_trace_record_read10(lba, offset, bufsize, s_block_size, ret);
 
     if (ret != ESP_OK)
     {
@@ -611,8 +631,10 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buff
 int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize)
 {
     (void)lun;
-    if (!s_card)
+    if (!s_card) {
+        usb_trace_record_write10(lba, offset, bufsize, s_block_size, ESP_ERR_INVALID_STATE);
         return -1;
+    }
     lock_io();
     esp_err_t ret = ESP_OK;
     bool fast = (offset == 0 && (bufsize % s_block_size) == 0);
@@ -648,6 +670,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *
     }
     unlock_io();
     stats_record_write(bufsize, fast);
+    usb_trace_record_write10(lba, offset, bufsize, s_block_size, ret);
 
     if (ret != ESP_OK)
     {
@@ -664,26 +687,43 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, boo
     (void)lun;
     (void)power_condition;
     (void)load_eject;
+    usb_trace_record_start_stop(0x1B, 0, start ? ESP_OK : ESP_FAIL);
     return start;
 }
 
 int32_t tud_msc_scsi_cb(uint8_t lun, uint8_t const scsi_cmd[16], void *buffer, uint16_t bufsize)
 {
     (void)buffer;
-    (void)bufsize;
     switch (scsi_cmd[0])
     {
     case SCSI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL:
+        usb_trace_record_prevent_allow_medium_removal(ESP_OK);
+        return 0;
     case 0x35: // SYNCHRONIZE_CACHE_10
         lock_io();
-        flush_cache_locked();
-        unlock_io();
-        return 0;
+        {
+            esp_err_t ret = flush_cache_locked();
+            unlock_io();
+            usb_trace_record_synchronize_cache(ret);
+            if (ret != ESP_OK) {
+                tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x03, 0x00);
+                return -1;
+            }
+            return 0;
+        }
+    case 0x1A: // MODE_SENSE_6
+    case 0x5A: // MODE_SENSE_10
+        usb_trace_record_mode_sense(scsi_cmd[0], bufsize, ESP_ERR_NOT_SUPPORTED);
+        tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
+        return -1;
     case SCSI_CMD_TEST_UNIT_READY:
+        usb_trace_record_test_unit_ready(s_card ? ESP_OK : ESP_ERR_INVALID_STATE);
         return s_card ? 0 : -1;
     case SCSI_CMD_START_STOP_UNIT:
+        usb_trace_record_start_stop(scsi_cmd[0], bufsize, ESP_OK);
         return 0;
     default:
+        usb_trace_record_other_scsi(scsi_cmd[0], bufsize, ESP_ERR_NOT_SUPPORTED);
         tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
         return -1;
     }
@@ -693,7 +733,8 @@ bool tud_msc_flush_cb(uint8_t lun)
 {
     (void)lun;
     lock_io();
-    flush_cache_locked();
+    esp_err_t ret = flush_cache_locked();
     unlock_io();
-    return true;
+    usb_trace_record_flush(ret);
+    return ret == ESP_OK;
 }

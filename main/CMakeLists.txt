@@ -9,6 +9,7 @@ idf_component_register(
         "msc.c"
         "server_client.c"
         "setup_mode.c"
+        "usb_trace.c"
         "web_fs.c"
     INCLUDE_DIRS
         "."

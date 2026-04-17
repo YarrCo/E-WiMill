@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <utime.h>
 
+#include "cJSON.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -20,6 +21,7 @@
 
 #include "msc.h"
 #include "sdcard.h"
+#include "usb_trace.h"
 
 #define TAG "WEBFS"
 #ifndef WEBFS_METRICS
@@ -295,6 +297,143 @@ static void send_json_error(httpd_req_t *req, const char *status, const char *js
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t send_cjson_response(httpd_req_t *req, cJSON *root)
+{
+    char *json = NULL;
+    if (!req || !root) {
+        if (root) {
+            cJSON_Delete(root);
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) {
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        return ESP_OK;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(json);
+    return ESP_OK;
+}
+
+static esp_err_t http_usb_trace_get(httpd_req_t *req)
+{
+    usb_trace_snapshot_t snapshot;
+    usb_trace_snapshot(&snapshot);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *recent = NULL;
+    if (!root) {
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        return ESP_OK;
+    }
+
+    cJSON_AddBoolToObject(root, "initialized", snapshot.initialized);
+    cJSON_AddBoolToObject(root, "session_active", snapshot.session_active);
+    cJSON_AddBoolToObject(root, "usb_attached", snapshot.usb_attached);
+    cJSON_AddBoolToObject(root, "host_connected", snapshot.host_connected);
+    cJSON_AddBoolToObject(root, "host_idle", snapshot.host_idle);
+    cJSON_AddBoolToObject(root, "media_active", snapshot.media_active);
+    cJSON_AddBoolToObject(root, "can_save_snapshot", snapshot.can_save_snapshot);
+    cJSON_AddBoolToObject(root, "can_clear", snapshot.can_clear);
+    cJSON_AddBoolToObject(root, "last_save_ok", snapshot.last_save_ok);
+    cJSON_AddStringToObject(root, "link_state", snapshot.usb_attached ? "ATTACHED" : "DETACHED");
+    cJSON_AddStringToObject(root, "host_state", snapshot.host_connected ? (snapshot.host_idle ? "HOST IDLE" : "HOST CONNECTED") : "HOST LOST");
+    cJSON_AddStringToObject(root, "media_state", snapshot.media_active ? "MEDIA ACTIVE" : "MEDIA IDLE");
+    cJSON_AddNumberToObject(root, "buffer_bytes", snapshot.buffer_bytes);
+    cJSON_AddNumberToObject(root, "entry_capacity", snapshot.entry_capacity);
+    cJSON_AddNumberToObject(root, "entries_stored", snapshot.entries_stored);
+    cJSON_AddNumberToObject(root, "total_events", snapshot.total_events);
+    cJSON_AddNumberToObject(root, "lost_events", snapshot.lost_events);
+    cJSON_AddNumberToObject(root, "session_duration_ms", snapshot.session_duration_ms);
+    cJSON_AddNumberToObject(root, "first_activity_ms", snapshot.first_activity_ms);
+    cJSON_AddNumberToObject(root, "last_activity_ms", snapshot.last_activity_ms);
+    cJSON_AddNumberToObject(root, "last_read_ms", snapshot.last_read_ms);
+    cJSON_AddNumberToObject(root, "last_write_ms", snapshot.last_write_ms);
+    cJSON_AddNumberToObject(root, "last_flush_ms", snapshot.last_flush_ms);
+    cJSON_AddNumberToObject(root, "last_scsi_ms", snapshot.last_scsi_ms);
+    cJSON_AddNumberToObject(root, "max_idle_gap_ms", snapshot.max_idle_gap_ms);
+    cJSON_AddNumberToObject(root, "max_burst_events", snapshot.max_burst_events);
+    cJSON_AddNumberToObject(root, "read10_count", snapshot.read10_count);
+    cJSON_AddNumberToObject(root, "write10_count", snapshot.write10_count);
+    cJSON_AddNumberToObject(root, "flush_count", snapshot.flush_count);
+    cJSON_AddNumberToObject(root, "other_scsi_count", snapshot.other_scsi_count);
+    cJSON_AddNumberToObject(root, "error_count", snapshot.error_count);
+    cJSON_AddNumberToObject(root, "bytes_read", (double)snapshot.bytes_read);
+    cJSON_AddNumberToObject(root, "bytes_written", (double)snapshot.bytes_written);
+    cJSON_AddNumberToObject(root, "last_saved_log_index", snapshot.last_saved_log_index);
+    cJSON_AddStringToObject(root, "last_saved_path", snapshot.last_saved_path);
+
+    recent = cJSON_AddArrayToObject(root, "recent");
+    if (!recent) {
+        cJSON_Delete(root);
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        return ESP_OK;
+    }
+
+    for (size_t i = 0; i < snapshot.recent_count; ++i) {
+        const usb_trace_entry_t *entry = &snapshot.recent[i];
+        cJSON *item = cJSON_CreateObject();
+        if (!item) {
+            cJSON_Delete(root);
+            send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+            return ESP_OK;
+        }
+        cJSON_AddNumberToObject(item, "seq", entry->seq);
+        cJSON_AddNumberToObject(item, "t_ms", entry->t_ms);
+        cJSON_AddStringToObject(item, "type", usb_trace_event_name((usb_trace_event_type_t)entry->type));
+        cJSON_AddStringToObject(item, "opcode_name", usb_trace_opcode_name(entry->opcode));
+        cJSON_AddNumberToObject(item, "opcode", entry->opcode);
+        cJSON_AddNumberToObject(item, "lba", entry->lba);
+        cJSON_AddNumberToObject(item, "blocks", entry->blocks);
+        cJSON_AddNumberToObject(item, "bytes", entry->bytes);
+        cJSON_AddNumberToObject(item, "offset", entry->offset);
+        cJSON_AddStringToObject(item, "result", usb_trace_result_name((usb_trace_result_t)entry->result));
+        cJSON_AddNumberToObject(item, "error_code", entry->error_code);
+        cJSON_AddItemToArray(recent, item);
+    }
+
+    return send_cjson_response(req, root);
+}
+
+static esp_err_t http_usb_trace_clear(httpd_req_t *req)
+{
+    usb_trace_clear();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+static esp_err_t http_usb_trace_save(httpd_req_t *req)
+{
+    if (web_fs_is_busy()) {
+        send_json_error(req, "423 Locked", "{\"error\":\"FILEOP_IN_PROGRESS\"}");
+        return ESP_OK;
+    }
+
+    char path[96];
+    uint32_t log_index = 0;
+    esp_err_t err = usb_trace_save_to_sd(path, sizeof(path), &log_index);
+    if (err != ESP_OK) {
+        send_json_error(req, "409 Conflict", "{\"error\":\"SNAPSHOT_UNAVAILABLE\"}");
+        return ESP_OK;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        return ESP_OK;
+    }
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddNumberToObject(root, "log_index", log_index);
+    cJSON_AddStringToObject(root, "path", path);
+    return send_cjson_response(req, root);
 }
 
 static char *find_seq(const char *buf, size_t len, const char *seq, size_t seq_len)
@@ -2061,6 +2200,24 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
         .handler = http_usb_attach,
         .user_ctx = NULL,
     };
+    httpd_uri_t usb_trace = {
+        .uri = "/api/usb/trace",
+        .method = HTTP_GET,
+        .handler = http_usb_trace_get,
+        .user_ctx = NULL,
+    };
+    httpd_uri_t usb_trace_clear = {
+        .uri = "/api/usb/trace/clear",
+        .method = HTTP_POST,
+        .handler = http_usb_trace_clear,
+        .user_ctx = NULL,
+    };
+    httpd_uri_t usb_trace_save = {
+        .uri = "/api/usb/trace/save",
+        .method = HTTP_POST,
+        .handler = http_usb_trace_save,
+        .user_ctx = NULL,
+    };
 
     httpd_register_uri_handler(server, &list);
     httpd_register_uri_handler(server, &upload);
@@ -2071,5 +2228,8 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
     httpd_register_uri_handler(server, &rename_req);
     httpd_register_uri_handler(server, &usb_detach);
     httpd_register_uri_handler(server, &usb_attach);
+    httpd_register_uri_handler(server, &usb_trace);
+    httpd_register_uri_handler(server, &usb_trace_clear);
+    httpd_register_uri_handler(server, &usb_trace_save);
     return ESP_OK;
 }

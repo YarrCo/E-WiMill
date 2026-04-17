@@ -22,6 +22,7 @@
 #include "led_status.h"
 #include "msc.h"
 #include "sdcard.h"
+#include "usb_trace.h"
 #include "web_fs.h"
 
 #define TAG "SETUP"
@@ -768,6 +769,16 @@ static const char k_index_html[] =
     ".file-list tr:hover{background:var(--cyan);color:#000;}.file-list tr.selected{background:var(--cyan);color:#000;text-shadow:none;font-weight:bold;}"
     ".banner-warn{display:none;border:2px solid var(--red);padding:15px;background:rgba(50,0,0,0.5);color:var(--red);"
     "text-align:center;box-shadow:0 0 15px var(--red);margin-bottom:15px;animation:blink 1s infinite alternate;}"
+    ".usb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:15px;}"
+    ".usb-card{border:1px solid var(--cyan);padding:10px;background:rgba(0,0,0,0.35);min-height:82px;}"
+    ".usb-card .label{font-size:0.75rem;color:rgba(0,243,255,0.7);margin-bottom:6px;display:block;}"
+    ".usb-card .value{font-size:1rem;color:var(--pink);word-break:break-word;}"
+    ".usb-actions{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:15px;}"
+    ".usb-actions .btn{flex:1 1 180px;}"
+    ".usb-events{max-height:340px;overflow:auto;border:1px solid var(--cyan);background:rgba(0,0,0,0.35);}"
+    ".usb-events table{width:100%;border-collapse:collapse;table-layout:fixed;}"
+    ".usb-events th,.usb-events td{border-bottom:1px solid rgba(0,243,255,0.2);padding:8px;vertical-align:top;word-break:break-word;}"
+    ".usb-events th{position:sticky;top:0;background:#02121f;z-index:1;}"
     "@keyframes blink{from{opacity:1;}to{opacity:0.7;}}"
     "</style></head><body>"
     "<div class=\"container\">"
@@ -775,7 +786,8 @@ static const char k_index_html[] =
     "<div class=\"sys-status\">SYSTEM: <span id=\"stSys\" class=\"status-badge\">...</span><br>"
     "USB LINK: <span id=\"stUsb\" class=\"status-badge\">...</span></div></header>"
     "<div class=\"tabs\"><button id=\"tabSetup\" class=\"tab-btn active\" onclick=\"setTab('setup')\">SYSTEM</button>"
-    "<button id=\"tabFiles\" class=\"tab-btn\" onclick=\"setTab('files')\">STORAGE</button></div>"
+    "<button id=\"tabFiles\" class=\"tab-btn\" onclick=\"setTab('files')\">STORAGE</button>"
+    "<button id=\"tabUsb\" class=\"tab-btn\" onclick=\"setTab('usb')\">USB LOG</button></div>"
     "<div id=\"setupView\" class=\"view active\">"
     "<h3 style=\"border-bottom:1px solid var(--pink);display:inline-block;\">DIAGNOSTICS</h3>"
     "<table class=\"diag-table\">"
@@ -831,14 +843,44 @@ static const char k_index_html[] =
     "<th>SIZE</th>"
     "<th id=\"thDate\" onclick=\"setSort('date')\">DATE</th>"
     "</tr></thead><tbody id=\"fsBody\"></tbody></table>"
+    "</div>"
+    "<div id=\"usbView\" class=\"view\">"
+    "<h3 style=\"border-bottom:1px solid var(--pink);display:inline-block;\">USB TRACE</h3>"
+    "<div class=\"usb-actions\">"
+    "<button id=\"btnUsbClear\" class=\"btn btn-danger\" onclick=\"clearUsbTrace()\">CLEAR RAM LOG</button>"
+    "<button id=\"btnUsbSave\" class=\"btn btn-main\" onclick=\"saveUsbTrace()\">SAVE SNAPSHOT TO SD</button>"
+    "</div>"
+    "<div class=\"usb-grid\">"
+    "<div class=\"usb-card\"><span class=\"label\">LINK STATE</span><div id=\"usbTraceLink\" class=\"value\">-</div></div>"
+    "<div class=\"usb-card\"><span class=\"label\">HOST STATE</span><div id=\"usbTraceHost\" class=\"value\">-</div></div>"
+    "<div class=\"usb-card\"><span class=\"label\">MEDIA STATE</span><div id=\"usbTraceMedia\" class=\"value\">-</div></div>"
+    "<div class=\"usb-card\"><span class=\"label\">RAM LOG</span><div id=\"usbTraceBuffer\" class=\"value\">-</div></div>"
+    "<div class=\"usb-card\"><span class=\"label\">EVENTS / LOST</span><div id=\"usbTraceCounts\" class=\"value\">-</div></div>"
+    "<div class=\"usb-card\"><span class=\"label\">LAST ACTIVITY</span><div id=\"usbTraceLast\" class=\"value\">-</div></div>"
+    "<div class=\"usb-card\"><span class=\"label\">READ / WRITE</span><div id=\"usbTraceRw\" class=\"value\">-</div></div>"
+    "<div class=\"usb-card\"><span class=\"label\">LAST SAVED</span><div id=\"usbTraceSaved\" class=\"value\">-</div></div>"
+    "</div>"
+    "<table class=\"diag-table\">"
+    "<tr><th>Metric</th><th>Value</th></tr>"
+    "<tr><td>Session Duration</td><td id=\"usbTraceDuration\" class=\"val-num\">-</td></tr>"
+    "<tr><td>First Activity</td><td id=\"usbTraceFirst\" class=\"val-num\">-</td></tr>"
+    "<tr><td>Last READ10</td><td id=\"usbTraceLastRead\" class=\"val-num\">-</td></tr>"
+    "<tr><td>Last WRITE10</td><td id=\"usbTraceLastWrite\" class=\"val-num\">-</td></tr>"
+    "<tr><td>Last FLUSH</td><td id=\"usbTraceLastFlush\" class=\"val-num\">-</td></tr>"
+    "<tr><td>Max Idle Gap</td><td id=\"usbTraceIdleGap\" class=\"val-num\">-</td></tr>"
+    "<tr><td>Max Burst</td><td id=\"usbTraceBurst\" class=\"val-num\">-</td></tr>"
+    "<tr><td>Other SCSI / Errors</td><td id=\"usbTraceOther\" class=\"val-num\">-</td></tr>"
+    "</table><br>"
+    "<div class=\"usb-events\"><table><thead><tr><th style=\"width:60px;\">SEQ</th><th style=\"width:90px;\">T</th><th style=\"width:140px;\">EVENT</th><th>DETAILS</th></tr></thead><tbody id=\"usbTraceBody\"></tbody></table></div>"
     "</div></div><script>"
     "let currentPath='/';let selected=null;let uploading=false;let downloading=false;let filled=false;"
     "let pc=null;let pb=null;let pt=null;"
     "let activeUploadXhr=null;let activeDownloadAbort=null;let activeDownloadXhr=null;"
-    "let lastUsbMode=null;let sortKey='name';let sortDir=1;"
+    "let lastUsbMode=null;let sortKey='name';let sortDir=1;let currentTab='setup';"
     "function fmt(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';return(b/1048576).toFixed(1)+' MB';}"
     "function fmtSize(b){if(!b)return'';if(b<1048576)return (b/1024).toFixed(1)+' KB';return (b/1048576).toFixed(2)+' MB';}"
     "function fmtDate(ts){if(!ts)return'';const d=new Date(ts*1000);return d.toLocaleString().replace(',', '');}"
+    "function fmtMs(ms){if(!ms&&ms!==0)return'-';if(ms<1000)return ms+' ms';if(ms<60000)return(ms/1000).toFixed(2)+' s';return Math.floor(ms/60000)+'m '+Math.floor((ms%60000)/1000)+'s';}"
     "function sortLabel(k){return sortKey===k?(sortDir>0?' ▲':' ▼'):'';}"
     "function updateSortHeaders(){document.getElementById('thName').textContent='NAME'+sortLabel('name');"
     "document.getElementById('thDate').textContent='DATE'+sortLabel('date');}"
@@ -849,9 +891,39 @@ static const char k_index_html[] =
     "if(an<bn)return -1*sortDir;if(an>bn)return 1*sortDir;return 0;});}"
     "function setTab(t){document.querySelectorAll('.view').forEach(e=>e.classList.remove('active'));"
     "document.querySelectorAll('.tab-btn').forEach(e=>e.classList.remove('active'));"
+    "currentTab=t;"
     "document.getElementById(t+'View').classList.add('active');"
-    "document.getElementById('tab'+(t==='setup'?'Setup':'Files')).classList.add('active');"
-    "if(t==='files') refreshFiles();}"
+    "document.getElementById('tab'+(t==='setup'?'Setup':(t==='files'?'Files':'Usb'))).classList.add('active');"
+    "if(t==='files') refreshFiles();if(t==='usb') refreshUsbTrace();}"
+    "function usbTraceDetail(e){let parts=[];if(e.type==='READ10'||e.type==='WRITE10'){parts.push('lba='+(e.lba||0));parts.push('blocks='+(e.blocks||0));}"
+    "if(e.bytes)parts.push('bytes='+fmt(e.bytes));if(e.offset)parts.push('offset='+e.offset);"
+    "parts.push('opcode='+e.opcode_name+' (0x'+Number(e.opcode||0).toString(16).padStart(2,'0').toUpperCase()+')');"
+    "parts.push('result='+e.result);if(e.error_code)parts.push('err='+e.error_code);return parts.join(' | ');}"
+    "async function refreshUsbTrace(){try{const r=await fetch('/api/usb/trace');const j=await r.json();"
+    "document.getElementById('usbTraceLink').textContent=j.link_state||'-';"
+    "document.getElementById('usbTraceHost').textContent=j.host_state||'-';"
+    "document.getElementById('usbTraceMedia').textContent=j.media_state||'-';"
+    "document.getElementById('usbTraceBuffer').textContent=fmt(j.buffer_bytes||0)+' / '+(j.entry_capacity||0)+' entries';"
+    "document.getElementById('usbTraceCounts').textContent=(j.entries_stored||0)+' / lost '+(j.lost_events||0);"
+    "document.getElementById('usbTraceLast').textContent=fmtMs(j.last_activity_ms);"
+    "document.getElementById('usbTraceRw').textContent='R '+(j.read10_count||0)+' / W '+(j.write10_count||0);"
+    "document.getElementById('usbTraceSaved').textContent=j.last_saved_path||'-';"
+    "document.getElementById('usbTraceDuration').textContent=fmtMs(j.session_duration_ms);"
+    "document.getElementById('usbTraceFirst').textContent=fmtMs(j.first_activity_ms);"
+    "document.getElementById('usbTraceLastRead').textContent=fmtMs(j.last_read_ms);"
+    "document.getElementById('usbTraceLastWrite').textContent=fmtMs(j.last_write_ms);"
+    "document.getElementById('usbTraceLastFlush').textContent=fmtMs(j.last_flush_ms);"
+    "document.getElementById('usbTraceIdleGap').textContent=fmtMs(j.max_idle_gap_ms);"
+    "document.getElementById('usbTraceBurst').textContent=(j.max_burst_events||0)+' events';"
+    "document.getElementById('usbTraceOther').textContent=(j.other_scsi_count||0)+' / '+(j.error_count||0);"
+    "document.getElementById('btnUsbSave').disabled=!j.can_save_snapshot;"
+    "document.getElementById('btnUsbClear').disabled=!j.can_clear;"
+    "const body=document.getElementById('usbTraceBody');body.innerHTML='';(j.recent||[]).forEach(e=>{const tr=document.createElement('tr');"
+    "tr.innerHTML='<td>'+e.seq+'</td><td>'+fmtMs(e.t_ms)+'</td><td>'+e.type+'</td><td>'+usbTraceDetail(e)+'</td>';body.appendChild(tr);});"
+    "if(!(j.recent||[]).length){const tr=document.createElement('tr');tr.innerHTML='<td colspan=\"4\">NO EVENTS</td>';body.appendChild(tr);}"
+    "}catch(e){console.error(e);}}"
+    "async function clearUsbTrace(){await fetch('/api/usb/trace/clear',{method:'POST'});refreshUsbTrace();updateStatus();}"
+    "async function saveUsbTrace(){const r=await fetch('/api/usb/trace/save',{method:'POST'});if(!r.ok){alert('Snapshot unavailable');return;}const j=await r.json();alert('Saved to '+(j.path||''));refreshUsbTrace();}"
     "async function updateStatus(){try{const r=await fetch('/api/status');const j=await r.json();"
     "const sSys=document.getElementById('stSys');const sUsb=document.getElementById('stUsb');"
     "if(j.sta_connected){sSys.textContent='ONLINE ('+j.sta_ip+')';sSys.className='status-badge status-ok';}"
@@ -864,6 +936,7 @@ static const char k_index_html[] =
     "document.getElementById('usbWarning').style.display='none';document.getElementById('toolbar').classList.remove('disabled');"
     "document.getElementById('btnAttach').style.display='inline-block';document.getElementById('btnDetach').style.display='none';}"
     "if(lastUsbMode&&lastUsbMode!==j.usb_mode&&j.usb_mode==='DETACHED'){refreshFiles();}"
+    "if(currentTab==='usb'){refreshUsbTrace();}"
     "lastUsbMode=j.usb_mode;"
     "document.getElementById('valDevName').textContent=j.dev_name;"
     "document.getElementById('valSsid').textContent=j.ssid||j.ap_ssid;"
@@ -985,9 +1058,11 @@ static esp_err_t http_root_get(httpd_req_t *req)
 
 static esp_err_t http_status_get(httpd_req_t *req)
 {
-    char resp[1024];
+    char resp[1536];
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
     bool mounted = sdcard_is_mounted();
+    usb_trace_snapshot_t usb_trace;
+    usb_trace_snapshot(&usb_trace);
 
     char last_ip[CONFIG_LAST_IP_LEN];
     char ssid[CONFIG_STA_SSID_LEN];
@@ -1046,7 +1121,9 @@ static esp_err_t http_status_get(httpd_req_t *req)
              "\"sd_mounted\":%s,\"sta_connected\":%s,\"sta_connecting\":%s,"
              "\"sta_ip\":\"%s\",\"sta_error\":\"%s\",\"ssid\":\"%s\",\"sta_psk\":\"%s\","
              "\"rssi\":%d,\"dev_name\":\"%s\",\"mdns_name\":\"%s\",\"web_port\":%u,"
-             "\"server_url\":\"%s\",\"server_enabled\":%s,\"poll_interval_sec\":%d,\"wifi_boot\":\"%s\"}",
+             "\"server_url\":\"%s\",\"server_enabled\":%s,\"poll_interval_sec\":%d,\"wifi_boot\":\"%s\","
+             "\"usb_trace_entries\":%u,\"usb_trace_lost\":%u,\"usb_trace_host_connected\":%s,"
+             "\"usb_trace_host_idle\":%s,\"usb_trace_media_active\":%s}",
              mode,
              s_active ? s_ap_ssid : "",
              s_active ? s_ap_ip : "",
@@ -1068,7 +1145,12 @@ static esp_err_t http_status_get(httpd_req_t *req)
              server_url,
              server_enabled ? "true" : "false",
              poll_interval_sec,
-             boot_str);
+             boot_str,
+             (unsigned)usb_trace.entries_stored,
+             (unsigned)usb_trace.lost_events,
+             usb_trace.host_connected ? "true" : "false",
+             usb_trace.host_idle ? "true" : "false",
+             usb_trace.media_active ? "true" : "false");
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
