@@ -1,5 +1,5 @@
 ESP32-S3-Zero production findings and fixes
-Updated: 2026-04-15
+Updated: 2026-04-17
 
 Branch:
 debug/esp32-s3-zero-client-v1
@@ -112,8 +112,38 @@ Fix:
 Files:
 - main/web_fs.c
 
+7. Upload could fail with NO_MEM after long uptime even when Wi-Fi and download still worked
+Symptoms:
+- Device could stay online for a long time and still answer ping.
+- Download through the web interface still worked.
+- Upload failed with NO_MEM, which meant the failure was local to the upload path.
+
+Root cause:
+- The upload path used a relatively heavy memory profile:
+  large receive/work buffers plus a large ringbuffer for the writer task.
+- This made upload much more sensitive to fragmentation and reduced available free block size,
+  especially after long uptime and repeated activity.
+- Download used much smaller buffers, so it could keep working while upload already failed.
+
+Fix:
+- Reduced upload receive buffer size.
+- Reduced upload ringbuffer sizes and added a smaller fallback tier.
+- Added heap diagnostics for upload allocation failures.
+- Split NO_MEM reporting into more specific cases for buffers vs upload context startup.
+
+Files:
+- main/web_fs.c
+
 Recommended next validation steps:
 1. Re-test large upload with weak Wi-Fi and verify that progress runs once.
 2. Re-test upload interruption and verify that the next upload works immediately.
 3. Re-enable server client and repeat long idle / weak-signal tests.
 4. If web UI still hangs under server traffic, inspect server_client HTTP loop separately.
+
+Wishlist:
+1. Improve USB trace interpretation to distinguish:
+   - idle/service filesystem probing by host/OS
+   - actual sequential file read/write workload
+   - future candidate pattern: CNC/G-code streaming versus ordinary FAT metadata access
+2. Base the heuristic on real trace sessions first, then add a second-pass analysis layer
+   instead of overloading the low-level raw/compact logger.
