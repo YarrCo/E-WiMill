@@ -12,6 +12,8 @@
 
 #define CONFIG_SERVER_URL_DEFAULT "http://192.168.1.48:8000"
 #define CONFIG_POLL_INTERVAL_DEFAULT 5
+#define CONFIG_USB_TRACE_MODE_DEFAULT 2
+#define CONFIG_USB_TRACE_INTERVAL_MS_DEFAULT 500
 
 typedef enum {
     WIFI_BOOT_AP = 0,
@@ -28,6 +30,8 @@ typedef struct {
     int poll_interval_sec;
     uint8_t server_enabled;
     uint8_t wifi_boot_mode;
+    uint8_t usb_trace_mode;
+    uint32_t usb_trace_interval_ms;
 } wimill_config_t;
 
 void config_load_defaults(wimill_config_t *cfg);

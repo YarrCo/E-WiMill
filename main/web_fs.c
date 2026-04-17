@@ -11,6 +11,7 @@
 #include <utime.h>
 
 #include "cJSON.h"
+#include "config_store.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -50,6 +51,9 @@ static uint8_t s_upload_recv_fallback[UPLOAD_RECV_BUF_SIZE];
 static uint8_t s_upload_work_fallback[UPLOAD_WORK_SIZE];
 static char s_upload_tail[UPLOAD_TAIL_SIZE];
 static char s_upload_file_buf[32 * 1024];
+
+static bool read_body(httpd_req_t *req, char *buf, size_t buf_len);
+static bool json_get_string(const char *body, const char *key, char *out, size_t out_len);
 
 typedef struct
 {
@@ -335,6 +339,7 @@ static esp_err_t http_usb_trace_get(httpd_req_t *req)
     }
 
     cJSON_AddBoolToObject(root, "initialized", snapshot.initialized);
+    cJSON_AddBoolToObject(root, "logging_enabled", snapshot.logging_enabled);
     cJSON_AddBoolToObject(root, "session_active", snapshot.session_active);
     cJSON_AddBoolToObject(root, "usb_attached", snapshot.usb_attached);
     cJSON_AddBoolToObject(root, "host_connected", snapshot.host_connected);
@@ -343,6 +348,8 @@ static esp_err_t http_usb_trace_get(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "can_save_snapshot", snapshot.can_save_snapshot);
     cJSON_AddBoolToObject(root, "can_clear", snapshot.can_clear);
     cJSON_AddBoolToObject(root, "last_save_ok", snapshot.last_save_ok);
+    cJSON_AddStringToObject(root, "logging_mode", usb_trace_mode_name(snapshot.mode));
+    cJSON_AddNumberToObject(root, "compact_interval_ms", snapshot.compact_interval_ms);
     cJSON_AddStringToObject(root, "link_state", snapshot.usb_attached ? "ATTACHED" : "DETACHED");
     cJSON_AddStringToObject(root, "host_state", snapshot.host_connected ? (snapshot.host_idle ? "HOST IDLE" : "HOST CONNECTED") : "HOST LOST");
     cJSON_AddStringToObject(root, "media_state", snapshot.media_active ? "MEDIA ACTIVE" : "MEDIA IDLE");
@@ -387,13 +394,20 @@ static esp_err_t http_usb_trace_get(httpd_req_t *req)
         }
         cJSON_AddNumberToObject(item, "seq", entry->seq);
         cJSON_AddNumberToObject(item, "t_ms", entry->t_ms);
+        cJSON_AddNumberToObject(item, "duration_ms", entry->duration_ms);
         cJSON_AddStringToObject(item, "type", usb_trace_event_name((usb_trace_event_type_t)entry->type));
         cJSON_AddStringToObject(item, "opcode_name", usb_trace_opcode_name(entry->opcode));
         cJSON_AddNumberToObject(item, "opcode", entry->opcode);
-        cJSON_AddNumberToObject(item, "lba", entry->lba);
+        cJSON_AddNumberToObject(item, "lba_first", entry->lba_first);
+        cJSON_AddNumberToObject(item, "lba_last", entry->lba_last);
+        cJSON_AddNumberToObject(item, "lba_min", entry->lba_min);
+        cJSON_AddNumberToObject(item, "lba_max", entry->lba_max);
         cJSON_AddNumberToObject(item, "blocks", entry->blocks);
         cJSON_AddNumberToObject(item, "bytes", entry->bytes);
+        cJSON_AddNumberToObject(item, "sample_count", entry->sample_count);
+        cJSON_AddNumberToObject(item, "max_blocks", entry->max_blocks);
         cJSON_AddNumberToObject(item, "offset", entry->offset);
+        cJSON_AddBoolToObject(item, "compact", (entry->flags & USB_TRACE_ENTRY_FLAG_COMPACT) != 0);
         cJSON_AddStringToObject(item, "result", usb_trace_result_name((usb_trace_result_t)entry->result));
         cJSON_AddNumberToObject(item, "error_code", entry->error_code);
         cJSON_AddItemToArray(recent, item);
@@ -434,6 +448,65 @@ static esp_err_t http_usb_trace_save(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "log_index", log_index);
     cJSON_AddStringToObject(root, "path", path);
     return send_cjson_response(req, root);
+}
+
+static esp_err_t http_usb_trace_config(httpd_req_t *req)
+{
+    char body[MAX_BODY_LEN];
+    char mode_raw[32];
+    char interval_raw[32];
+    usb_trace_mode_t mode = USB_TRACE_MODE_COMPACT;
+    uint32_t interval_ms = 0;
+
+    if (!read_body(req, body, sizeof(body))) {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_BODY\"}");
+        return ESP_OK;
+    }
+    if (!json_get_string(body, "mode", mode_raw, sizeof(mode_raw))) {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"MODE_REQUIRED\"}");
+        return ESP_OK;
+    }
+    if (!json_get_string(body, "interval_ms", interval_raw, sizeof(interval_raw))) {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"INTERVAL_REQUIRED\"}");
+        return ESP_OK;
+    }
+
+    for (size_t i = 0; mode_raw[i] != '\0'; ++i) {
+        mode_raw[i] = (char)toupper((unsigned char)mode_raw[i]);
+    }
+
+    if (strcmp(mode_raw, "OFF") == 0) {
+        mode = USB_TRACE_MODE_OFF;
+    } else if (strcmp(mode_raw, "FULL") == 0) {
+        mode = USB_TRACE_MODE_FULL;
+    } else if (strcmp(mode_raw, "COMPACT") == 0) {
+        mode = USB_TRACE_MODE_COMPACT;
+    } else {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_MODE\"}");
+        return ESP_OK;
+    }
+
+    interval_ms = (uint32_t)strtoul(interval_raw, NULL, 10);
+    if (usb_trace_configure(mode, interval_ms) != ESP_OK) {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"CONFIG_FAIL\"}");
+        return ESP_OK;
+    }
+
+    {
+        wimill_config_t cfg;
+        if (config_load(&cfg) == ESP_OK) {
+            cfg.usb_trace_mode = (uint8_t)mode;
+            cfg.usb_trace_interval_ms = interval_ms;
+            if (config_save(&cfg) != ESP_OK) {
+                send_json_error(req, "500 Internal Server Error", "{\"error\":\"SAVE_FAIL\"}");
+                return ESP_OK;
+            }
+        }
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
 }
 
 static char *find_seq(const char *buf, size_t len, const char *seq, size_t seq_len)
@@ -2218,6 +2291,12 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
         .handler = http_usb_trace_save,
         .user_ctx = NULL,
     };
+    httpd_uri_t usb_trace_config = {
+        .uri = "/api/usb/trace/config",
+        .method = HTTP_POST,
+        .handler = http_usb_trace_config,
+        .user_ctx = NULL,
+    };
 
     httpd_register_uri_handler(server, &list);
     httpd_register_uri_handler(server, &upload);
@@ -2231,5 +2310,6 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
     httpd_register_uri_handler(server, &usb_trace);
     httpd_register_uri_handler(server, &usb_trace_clear);
     httpd_register_uri_handler(server, &usb_trace_save);
+    httpd_register_uri_handler(server, &usb_trace_config);
     return ESP_OK;
 }

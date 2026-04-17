@@ -35,6 +35,8 @@ void config_load_defaults(wimill_config_t *cfg)
     cfg->poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
     cfg->server_enabled = 1;
     cfg->wifi_boot_mode = WIFI_BOOT_AP;
+    cfg->usb_trace_mode = CONFIG_USB_TRACE_MODE_DEFAULT;
+    cfg->usb_trace_interval_ms = CONFIG_USB_TRACE_INTERVAL_MS_DEFAULT;
 }
 
 static esp_err_t read_str(nvs_handle_t nvs, const char *key, char *out, size_t out_len)
@@ -139,6 +141,28 @@ esp_err_t config_load(wimill_config_t *cfg)
         cfg->poll_interval_sec = CONFIG_POLL_INTERVAL_DEFAULT;
     }
 
+    {
+        uint8_t trace_mode = cfg->usb_trace_mode;
+        err = nvs_get_u8(nvs, "trace_mode", &trace_mode);
+        if (err == ESP_OK) {
+            cfg->usb_trace_mode = trace_mode;
+        } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+            nvs_close(nvs);
+            return err;
+        }
+    }
+
+    {
+        uint32_t trace_interval = cfg->usb_trace_interval_ms;
+        err = nvs_get_u32(nvs, "trace_int", &trace_interval);
+        if (err == ESP_OK) {
+            cfg->usb_trace_interval_ms = trace_interval;
+        } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+            nvs_close(nvs);
+            return err;
+        }
+    }
+
     nvs_close(nvs);
     return ESP_OK;
 }
@@ -164,6 +188,8 @@ esp_err_t config_save(const wimill_config_t *cfg)
     if (err == ESP_OK) err = nvs_set_u8(nvs, "wifi_boot", cfg->wifi_boot_mode);
     if (err == ESP_OK) err = nvs_set_u16(nvs, "web_port", cfg->web_port);
     if (err == ESP_OK) err = nvs_set_i32(nvs, "poll_sec", cfg->poll_interval_sec);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "trace_mode", cfg->usb_trace_mode);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, "trace_int", cfg->usb_trace_interval_ms);
     if (err == ESP_OK) err = nvs_commit(nvs);
 
     nvs_close(nvs);

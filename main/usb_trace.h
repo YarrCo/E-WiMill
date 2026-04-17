@@ -13,6 +13,12 @@ extern "C" {
 #define USB_TRACE_RECENT_MAX 24
 
 typedef enum {
+    USB_TRACE_MODE_OFF = 0,
+    USB_TRACE_MODE_FULL,
+    USB_TRACE_MODE_COMPACT,
+} usb_trace_mode_t;
+
+typedef enum {
     USB_TRACE_EVENT_NONE = 0,
     USB_TRACE_EVENT_MSC_ATTACH,
     USB_TRACE_EVENT_MSC_DETACH,
@@ -37,22 +43,33 @@ typedef enum {
     USB_TRACE_RESULT_ERROR = 2,
 } usb_trace_result_t;
 
+enum {
+    USB_TRACE_ENTRY_FLAG_COMPACT = 1u << 0,
+};
+
 typedef struct {
     uint32_t seq;
     uint32_t t_ms;
-    uint32_t lba;
+    uint32_t duration_ms;
+    uint32_t lba_first;
+    uint32_t lba_last;
+    uint32_t lba_min;
+    uint32_t lba_max;
     uint32_t blocks;
     uint32_t bytes;
+    uint32_t sample_count;
     uint16_t offset;
+    uint16_t max_blocks;
     uint8_t type;
     uint8_t opcode;
     uint8_t result;
-    uint8_t reserved[3];
+    uint8_t flags;
     int32_t error_code;
 } usb_trace_entry_t;
 
 typedef struct {
     bool initialized;
+    bool logging_enabled;
     bool session_active;
     bool usb_attached;
     bool host_connected;
@@ -83,6 +100,8 @@ typedef struct {
     uint64_t bytes_read;
     uint64_t bytes_written;
     uint32_t last_saved_log_index;
+    uint32_t compact_interval_ms;
+    usb_trace_mode_t mode;
     char last_saved_path[96];
     size_t recent_count;
     usb_trace_entry_t recent[USB_TRACE_RECENT_MAX];
@@ -92,6 +111,9 @@ esp_err_t usb_trace_init(void);
 void usb_trace_session_begin(void);
 void usb_trace_session_end(void);
 void usb_trace_clear(void);
+
+esp_err_t usb_trace_configure(usb_trace_mode_t mode, uint32_t compact_interval_ms);
+void usb_trace_get_config(usb_trace_mode_t *out_mode, uint32_t *out_compact_interval_ms);
 
 void usb_trace_record_read10(uint32_t lba, uint32_t offset, uint32_t bytes, uint32_t block_size, esp_err_t result);
 void usb_trace_record_write10(uint32_t lba, uint32_t offset, uint32_t bytes, uint32_t block_size, esp_err_t result);
@@ -108,6 +130,7 @@ void usb_trace_record_other_scsi(uint8_t opcode, uint32_t bytes, esp_err_t resul
 void usb_trace_snapshot(usb_trace_snapshot_t *out_snapshot);
 esp_err_t usb_trace_save_to_sd(char *out_path, size_t out_path_len, uint32_t *out_log_index);
 
+const char *usb_trace_mode_name(usb_trace_mode_t mode);
 const char *usb_trace_event_name(usb_trace_event_type_t type);
 const char *usb_trace_opcode_name(uint8_t opcode);
 const char *usb_trace_result_name(usb_trace_result_t result);
