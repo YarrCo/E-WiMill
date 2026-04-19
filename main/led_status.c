@@ -16,6 +16,8 @@ static TaskHandle_t s_led_task = NULL;
 static bool s_setup_active = false;
 static bool s_setup_entry_pending = false;
 static bool s_wifi_disconnected = false;
+static bool s_queue_pending = false;
+static bool s_queue_syncing = false;
 
 static void set_color(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -111,6 +113,14 @@ static void led_task(void *arg)
             blink_pattern(96, 0, 24, 200, 800);
             continue;
         }
+        if (s_queue_syncing) {
+            blink_pattern(72, 56, 0, 100, 100);
+            continue;
+        }
+        if (s_queue_pending) {
+            blink_pattern(72, 48, 0, 150, 550);
+            continue;
+        }
         switch (s_state) {
         case LED_STATE_BOOT:
             blink_pattern(0, 64, 0, 50, 500);
@@ -127,7 +137,10 @@ static void led_task(void *arg)
             blink_pattern(64, 0, 0, 100, 800);
             break;
         case LED_STATE_QUEUE_WAIT:
-            blink_pattern(48, 0, 48, 150, 500);
+            blink_pattern(72, 48, 0, 150, 550);
+            break;
+        case LED_STATE_QUEUE_SYNC:
+            blink_pattern(72, 56, 0, 100, 100);
             break;
         case LED_STATE_WIFI_DISCONNECTED:
             blink_pattern(96, 0, 24, 200, 800);
@@ -186,4 +199,10 @@ void led_status_set_setup(bool active)
 void led_status_set_wifi(bool connected)
 {
     s_wifi_disconnected = !connected;
+}
+
+void led_status_set_queue(bool pending, bool syncing)
+{
+    s_queue_pending = pending;
+    s_queue_syncing = syncing;
 }

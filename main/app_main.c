@@ -13,11 +13,15 @@
 #include "msc.h"
 #include "server_client.h"
 #include "setup_mode.h"
+#include "web_fs.h"
 #include "wimill_pins.h"
 
 #define TAG "APP"
 #define STARTUP_TASK_STACK 12288
 #define STARTUP_TASK_PRIO 5
+#define BUTTON_SYNC_TASK_STACK 8192
+
+static TaskHandle_t s_button_sync_task = NULL;
 
 static void setup_button_cb(void *ctx)
 {
@@ -31,6 +35,55 @@ static void setup_button_cb(void *ctx)
         return;
     }
     setup_mode_start();
+}
+
+static void button_sync_task(void *ctx)
+{
+    (void)ctx;
+    uint32_t synced = 0;
+    uint32_t failed = 0;
+    esp_err_t err;
+
+    if (setup_mode_is_active()) {
+        ESP_LOGI(TAG, "Ignoring triple-click while setup mode is active");
+        s_button_sync_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    if (!file_queue_has_pending()) {
+        ESP_LOGI(TAG, "Triple-click ignored: queue is empty");
+        s_button_sync_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Triple-click sync start");
+    err = web_fs_detach_sync_attach(&synced, &failed);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Triple-click sync failed: %s synced=%lu failed=%lu",
+                 esp_err_to_name(err), (unsigned long)synced, (unsigned long)failed);
+    } else {
+        ESP_LOGI(TAG, "Triple-click sync done: synced=%lu failed=%lu",
+                 (unsigned long)synced, (unsigned long)failed);
+    }
+
+    s_button_sync_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void sync_button_cb(void *ctx)
+{
+    (void)ctx;
+    if (s_button_sync_task) {
+        ESP_LOGI(TAG, "Triple-click ignored: sync task already running");
+        return;
+    }
+    if (xTaskCreate(button_sync_task, "button_sync", BUTTON_SYNC_TASK_STACK, NULL, 6,
+                    &s_button_sync_task) != pdPASS) {
+        s_button_sync_task = NULL;
+        ESP_LOGW(TAG, "Failed to create button sync task");
+    }
 }
 
 static void startup_task(void *ctx)
@@ -104,7 +157,7 @@ void app_main(void)
         ESP_LOGE(TAG, "Setup mode autostart failed: %s", esp_err_to_name(err));
     }
 
-    err = button_longpress_init(WIMILL_PIN_SETUP_BTN, 5000, 40, setup_button_cb, NULL);
+    err = button_longpress_init(WIMILL_PIN_SETUP_BTN, 5000, 40, setup_button_cb, sync_button_cb, NULL);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Button init failed: %s", esp_err_to_name(err));
     }

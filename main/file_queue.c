@@ -15,6 +15,7 @@
 #include "freertos/semphr.h"
 #include "wear_levelling.h"
 
+#include "led_status.h"
 #include "sdcard.h"
 
 #define TAG "FILEQ"
@@ -635,6 +636,7 @@ static void refresh_status_locked(void)
     if (!s_queue.mounted) {
         s_queue.status.initialized = false;
         s_queue.status.backend_ready = false;
+        led_status_set_queue(false, false);
         return;
     }
 
@@ -653,6 +655,7 @@ static void refresh_status_locked(void)
     s_queue.status.has_pending = total_count > 0;
     s_queue.status.initialized = true;
     s_queue.status.backend_ready = true;
+    led_status_set_queue(s_queue.status.has_pending, s_queue.status.sync_in_progress);
 }
 
 static void apply_mtime_local(const char *path, time_t t)
@@ -1309,6 +1312,7 @@ void file_queue_deinit(void)
         s_queue.wl_handle = WL_INVALID_HANDLE;
     }
     memset(&s_queue.status, 0, sizeof(s_queue.status));
+    led_status_set_queue(false, false);
     queue_unlock();
 
     vSemaphoreDelete(s_queue.mutex);

@@ -622,6 +622,28 @@ static bool fileop_try_lock(httpd_req_t *req)
     return true;
 }
 
+static esp_err_t ensure_fileop_mutex(void)
+{
+    if (!s_fileop_mutex)
+    {
+        s_fileop_mutex = xSemaphoreCreateMutex();
+        if (!s_fileop_mutex)
+        {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    return ESP_OK;
+}
+
+static bool fileop_try_lock_noresp(void)
+{
+    if (ensure_fileop_mutex() != ESP_OK)
+    {
+        return false;
+    }
+    return xSemaphoreTake(s_fileop_mutex, 0) == pdTRUE;
+}
+
 static void fileop_unlock(void)
 {
     if (s_fileop_mutex)
@@ -642,6 +664,53 @@ bool web_fs_is_busy(void)
         return false;
     }
     return true;
+}
+
+esp_err_t web_fs_detach_sync_attach(uint32_t *out_synced, uint32_t *out_failed)
+{
+    esp_err_t err = ESP_OK;
+
+    if (out_synced)
+    {
+        *out_synced = 0;
+    }
+    if (out_failed)
+    {
+        *out_failed = 0;
+    }
+    if (!fileop_try_lock_noresp())
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (msc_get_state() == MSC_STATE_USB_ATTACHED)
+    {
+        err = msc_detach();
+        if (err != ESP_OK)
+        {
+            fileop_unlock();
+            return err;
+        }
+    }
+    else if (!sdcard_is_mounted())
+    {
+        sdcard_set_mode(SDCARD_MODE_APP);
+        err = sdcard_mount();
+        if (err != ESP_OK)
+        {
+            fileop_unlock();
+            return err;
+        }
+    }
+
+    err = file_queue_sync_to_sd(out_synced, out_failed);
+    if (err == ESP_OK)
+    {
+        err = msc_attach();
+    }
+
+    fileop_unlock();
+    return err;
 }
 
 static void url_decode(char *dst, size_t dst_len, const char *src)
