@@ -4,6 +4,7 @@ idf_component_register(
         "cli.c"
         "config_store.c"
         "button_longpress.c"
+        "file_queue.c"
         "sdcard.c"
         "led_status.c"
         "msc.c"
