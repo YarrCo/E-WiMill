@@ -1186,13 +1186,13 @@ static esp_err_t send_manifest_fs_list(httpd_req_t *req, const char *rel_path)
         json_escape(safe_name, sizeof(safe_name), item->name);
         if (item->is_dir)
         {
-            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"dir\",\"mtime\":%lld}",
+            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"dir\",\"mtime\":%lld,\"recent\":false}",
                      safe_name, (long long)item->mtime);
         }
         else
         {
-            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"file\",\"size\":%lu,\"mtime\":%lld}",
-                     safe_name, (unsigned long)item->size_bytes, (long long)item->mtime);
+            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"file\",\"size\":%lu,\"mtime\":%lld,\"recent\":%s}",
+                     safe_name, (unsigned long)item->size_bytes, (long long)item->mtime, item->recent ? "true" : "false");
         }
         httpd_resp_sendstr_chunk(req, line);
     }
@@ -1274,15 +1274,16 @@ static esp_err_t http_fs_list(httpd_req_t *req)
         if (S_ISDIR(st.st_mode))
         {
             char line[200];
-            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"dir\",\"mtime\":%lld}",
+            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"dir\",\"mtime\":%lld,\"recent\":false}",
                      safe_name, (long long)st.st_mtime);
             httpd_resp_sendstr_chunk(req, line);
         }
         else
         {
             char line[220];
-            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"file\",\"size\":%ld,\"mtime\":%lld}",
-                     safe_name, (long)st.st_size, (long long)st.st_mtime);
+            bool recent = file_queue_is_recent_sync_path(item_rel);
+            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"file\",\"size\":%ld,\"mtime\":%lld,\"recent\":%s}",
+                     safe_name, (long)st.st_size, (long long)st.st_mtime, recent ? "true" : "false");
             httpd_resp_sendstr_chunk(req, line);
         }
     }
@@ -1952,6 +1953,95 @@ cleanup:
     return result;
 }
 
+static esp_err_t send_download_file(httpd_req_t *req, const char *log_path, const char *full_path)
+{
+    struct stat st;
+    if (stat(full_path, &st) != 0)
+    {
+        send_json_error(req, "404 Not Found", "{\"error\":\"NOT_FOUND\"}");
+        return ESP_OK;
+    }
+    if (S_ISDIR(st.st_mode))
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"IS_DIRECTORY\"}");
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "download start: %s size=%lld", log_path ? log_path : full_path, (long long)st.st_size);
+
+    char *size_hdr = heap_caps_malloc(32, MALLOC_CAP_8BIT);
+    if (!size_hdr)
+    {
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        return ESP_OK;
+    }
+    snprintf(size_hdr, 32, "%lld", (long long)st.st_size);
+
+    httpd_resp_set_hdr(req, "X-Content-Length", size_hdr);
+    httpd_resp_set_type(req, "application/octet-stream");
+
+    FILE *fp = fopen(full_path, "rb");
+    if (!fp)
+    {
+        heap_caps_free(size_hdr);
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"OPEN_FAIL\"}");
+        return ESP_OK;
+    }
+
+    size_t buf_size = 0;
+    char *buf = download_alloc_buf(&buf_size);
+    if (!buf)
+    {
+        fclose(fp);
+        heap_caps_free(size_hdr);
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
+        return ESP_OK;
+    }
+    ESP_LOGI(TAG, "download buffer=%u", (unsigned)buf_size);
+
+#if WEBFS_METRICS
+    int64_t start_us = esp_timer_get_time();
+    int64_t last_log = start_us;
+    uint64_t bytes_sent = 0;
+    uint32_t send_fail = 0;
+#endif
+
+    size_t n = 0;
+    while ((n = fread(buf, 1, buf_size, fp)) > 0)
+    {
+        esp_err_t send_err = httpd_resp_send_chunk(req, buf, n);
+        if (send_err != ESP_OK)
+        {
+            ESP_LOGW(TAG, "download send failed: %s", esp_err_to_name(send_err));
+#if WEBFS_DOWNLOAD_METRICS
+            send_fail++;
+#endif
+            fclose(fp);
+            heap_caps_free(buf);
+            heap_caps_free(size_hdr);
+            return ESP_OK;
+        }
+#if WEBFS_METRICS
+        bytes_sent += n;
+        int64_t now_us = esp_timer_get_time();
+        if (now_us - last_log >= 1000000)
+        {
+            double elapsed_s = (double)(now_us - start_us) / 1e6;
+            double avg_kbps = elapsed_s > 0.0 ? (double)bytes_sent / 1024.0 / elapsed_s : 0.0;
+            ESP_LOGI(TAG, "download stats: bytes=%llu avg=%.1f KB/s fail=%u",
+                     (unsigned long long)bytes_sent, avg_kbps, (unsigned)send_fail);
+            last_log = now_us;
+        }
+#endif
+    }
+
+    fclose(fp);
+    heap_caps_free(buf);
+    heap_caps_free(size_hdr);
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
 static esp_err_t http_fs_download(httpd_req_t *req)
 {
     if (!fs_gate(req))
@@ -1982,91 +2072,7 @@ static esp_err_t http_fs_download(httpd_req_t *req)
         goto cleanup;
     }
 
-    struct stat st;
-    if (stat(full_path, &st) != 0)
-    {
-        send_json_error(req, "404 Not Found", "{\"error\":\"NOT_FOUND\"}");
-        goto cleanup;
-    }
-    if (S_ISDIR(st.st_mode))
-    {
-        send_json_error(req, "400 Bad Request", "{\"error\":\"IS_DIRECTORY\"}");
-        goto cleanup;
-    }
-
-    ESP_LOGI(TAG, "download start: %s size=%lld", rel_path, (long long)st.st_size);
-
-    char *size_hdr = heap_caps_malloc(32, MALLOC_CAP_8BIT);
-    if (!size_hdr)
-    {
-        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
-        goto cleanup;
-    }
-    snprintf(size_hdr, 32, "%lld", (long long)st.st_size);
-
-    httpd_resp_set_hdr(req, "X-Content-Length", size_hdr);
-    httpd_resp_set_type(req, "application/octet-stream");
-
-    FILE *fp = fopen(full_path, "rb");
-    if (!fp)
-    {
-        heap_caps_free(size_hdr);
-        send_json_error(req, "500 Internal Server Error", "{\"error\":\"OPEN_FAIL\"}");
-        goto cleanup;
-    }
-
-    size_t buf_size = 0;
-    char *buf = download_alloc_buf(&buf_size);
-    if (!buf)
-    {
-        fclose(fp);
-        heap_caps_free(size_hdr);
-        send_json_error(req, "500 Internal Server Error", "{\"error\":\"NO_MEM\"}");
-        goto cleanup;
-    }
-    ESP_LOGI(TAG, "download buffer=%u", (unsigned)buf_size);
-
-#if WEBFS_METRICS
-    int64_t start_us = esp_timer_get_time();
-    int64_t last_log = start_us;
-    uint64_t bytes_sent = 0;
-    uint32_t send_fail = 0;
-#endif
-
-    size_t n = 0;
-    uint32_t chunk_count = 0;
-    while ((n = fread(buf, 1, buf_size, fp)) > 0)
-    {
-        esp_err_t send_err = httpd_resp_send_chunk(req, buf, n);
-        if (send_err != ESP_OK)
-        {
-            ESP_LOGW(TAG, "download send failed: %s", esp_err_to_name(send_err));
-#if WEBFS_DOWNLOAD_METRICS
-            send_fail++;
-#endif
-            fclose(fp);
-            heap_caps_free(buf);
-            heap_caps_free(size_hdr);
-            goto cleanup;
-        }
-#if WEBFS_METRICS
-        bytes_sent += n;
-        int64_t now_us = esp_timer_get_time();
-        if (now_us - last_log >= 1000000)
-        {
-            double elapsed_s = (double)(now_us - start_us) / 1e6;
-            double avg_kbps = elapsed_s > 0.0 ? (double)bytes_sent / 1024.0 / elapsed_s : 0.0;
-            ESP_LOGI(TAG, "download stats: bytes=%llu avg=%.1f KB/s fail=%u",
-                     (unsigned long long)bytes_sent, avg_kbps, (unsigned)send_fail);
-            last_log = now_us;
-        }
-#endif
-        chunk_count++;
-    }
-    fclose(fp);
-    heap_caps_free(buf);
-    heap_caps_free(size_hdr);
-    httpd_resp_send_chunk(req, NULL, 0);
+    (void)send_download_file(req, rel_path, full_path);
     fileop_unlock();
     return ESP_OK;
 
@@ -2154,6 +2160,98 @@ static esp_err_t http_fs_mkdir(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     (void)file_queue_refresh_manifest_from_sd();
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    fileop_unlock();
+    return ESP_OK;
+}
+
+static esp_err_t http_queue_download_stage(httpd_req_t *req)
+{
+    if (!fileop_try_lock(req))
+    {
+        drain_body(req);
+        return ESP_OK;
+    }
+
+    char body[MAX_BODY_LEN];
+    char rel_path[FILE_QUEUE_PATH_LEN] = {0};
+    if (!read_body(req, body, sizeof(body)))
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_BODY\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+    if (!json_get_string(body, "path", rel_path, sizeof(rel_path)))
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_REQUIRED\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+
+    esp_err_t err = file_queue_stage_download(rel_path);
+    if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE)
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+    if (err != ESP_OK)
+    {
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"QUEUE_STAGE_FAIL\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, "{\"ok\":true,\"queued\":true}", HTTPD_RESP_USE_STRLEN);
+    fileop_unlock();
+    return ESP_OK;
+}
+
+static esp_err_t http_queue_download(httpd_req_t *req)
+{
+    if (!fileop_try_lock(req))
+    {
+        return ESP_OK;
+    }
+
+    char rel_path[MAX_PATH_LEN];
+    char export_path[FILE_QUEUE_PATH_LEN];
+    if (!get_query_path(req, rel_path, sizeof(rel_path)))
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        goto cleanup;
+    }
+    if (strcmp(rel_path, "/") == 0)
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        goto cleanup;
+    }
+    esp_err_t err = file_queue_prepare_export_download(rel_path[0] == '/' ? rel_path + 1 : rel_path,
+                                                       export_path,
+                                                       sizeof(export_path),
+                                                       NULL,
+                                                       NULL);
+    if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE)
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        goto cleanup;
+    }
+    if (err == ESP_ERR_NOT_FOUND)
+    {
+        send_json_error(req, "404 Not Found", "{\"error\":\"NOT_FOUND\"}");
+        goto cleanup;
+    }
+    if (err != ESP_OK)
+    {
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"OPEN_FAIL\"}");
+        goto cleanup;
+    }
+
+    (void)send_download_file(req, rel_path, export_path);
+    fileop_unlock();
+    return ESP_OK;
+
+cleanup:
     fileop_unlock();
     return ESP_OK;
 }
@@ -2615,6 +2713,18 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
         .handler = http_queue_delete,
         .user_ctx = NULL,
     };
+    httpd_uri_t queue_download_stage = {
+        .uri = "/api/queue/download",
+        .method = HTTP_POST,
+        .handler = http_queue_download_stage,
+        .user_ctx = NULL,
+    };
+    httpd_uri_t queue_download = {
+        .uri = "/api/queue/download",
+        .method = HTTP_GET,
+        .handler = http_queue_download,
+        .user_ctx = NULL,
+    };
     httpd_uri_t usb_detach = {
         .uri = "/api/usb/detach",
         .method = HTTP_POST,
@@ -2663,6 +2773,8 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
     if ((err = register_uri_checked(server, &queue_status)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &queue_list)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &queue_delete)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &queue_download_stage)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &queue_download)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_detach)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_attach)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_trace)) != ESP_OK) return err;

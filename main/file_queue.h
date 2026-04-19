@@ -33,6 +33,7 @@ typedef struct {
     bool is_dir;
     uint32_t size_bytes;
     uint64_t mtime;
+    bool recent;
 } file_queue_fs_item_t;
 
 esp_err_t file_queue_init(void);
@@ -46,6 +47,7 @@ size_t file_queue_list_manifest_dir(const char *rel_path,
                                     file_queue_fs_item_t *out_items,
                                     size_t max_items,
                                     bool *out_complete);
+bool file_queue_is_recent_sync_path(const char *rel_path);
 esp_err_t file_queue_prepare_upload(const char *rel_path,
                                     bool overwrite,
                                     char *out_full_path,
@@ -54,5 +56,11 @@ esp_err_t file_queue_prepare_upload(const char *rel_path,
                                     size_t out_tmp_len,
                                     bool *out_target_exists);
 esp_err_t file_queue_stage_delete(const char *rel_path);
+esp_err_t file_queue_stage_download(const char *rel_path);
+esp_err_t file_queue_prepare_export_download(const char *rel_path,
+                                            char *out_full_path,
+                                            size_t out_full_len,
+                                            uint64_t *out_size,
+                                            uint64_t *out_mtime);
 esp_err_t file_queue_delete(const char *rel_path, const char *state);
 esp_err_t file_queue_sync_to_sd(uint32_t *out_copied, uint32_t *out_failed);
