@@ -57,6 +57,16 @@ static char s_upload_file_buf[32 * 1024];
 static bool read_body(httpd_req_t *req, char *buf, size_t buf_len);
 static bool json_get_string(const char *body, const char *key, char *out, size_t out_len);
 
+static esp_err_t register_uri_checked(httpd_handle_t server, const httpd_uri_t *uri)
+{
+    esp_err_t err = httpd_register_uri_handler(server, uri);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "register uri failed: %s (%s)", uri ? uri->uri : "<null>", esp_err_to_name(err));
+    }
+    return err;
+}
+
 typedef struct
 {
     RingbufHandle_t rb;
@@ -2372,19 +2382,20 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
         .user_ctx = NULL,
     };
 
-    httpd_register_uri_handler(server, &list);
-    httpd_register_uri_handler(server, &upload);
-    httpd_register_uri_handler(server, &upload_raw);
-    httpd_register_uri_handler(server, &download);
-    httpd_register_uri_handler(server, &mkdir_req);
-    httpd_register_uri_handler(server, &del_req);
-    httpd_register_uri_handler(server, &rename_req);
-    httpd_register_uri_handler(server, &queue_status);
-    httpd_register_uri_handler(server, &usb_detach);
-    httpd_register_uri_handler(server, &usb_attach);
-    httpd_register_uri_handler(server, &usb_trace);
-    httpd_register_uri_handler(server, &usb_trace_clear);
-    httpd_register_uri_handler(server, &usb_trace_save);
-    httpd_register_uri_handler(server, &usb_trace_config);
-    return ESP_OK;
+    esp_err_t err = ESP_OK;
+    if ((err = register_uri_checked(server, &list)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &upload)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &upload_raw)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &download)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &mkdir_req)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &del_req)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &rename_req)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &queue_status)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &usb_detach)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &usb_attach)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &usb_trace)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &usb_trace_clear)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &usb_trace_save)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &usb_trace_config)) != ESP_OK) return err;
+    return err;
 }

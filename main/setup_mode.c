@@ -64,6 +64,16 @@ static void schedule_sta_connect(void);
 static esp_err_t setup_wifi_init_base(void);
 static esp_err_t setup_sta_only_start(void);
 
+static esp_err_t register_setup_uri_checked(httpd_handle_t server, const httpd_uri_t *uri)
+{
+    esp_err_t err = httpd_register_uri_handler(server, uri);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "register uri failed: %s (%s)", uri ? uri->uri : "<null>", esp_err_to_name(err));
+    }
+    return err;
+}
+
 static void reboot_timer_cb(void *arg)
 {
     (void)arg;
@@ -1274,9 +1284,9 @@ static esp_err_t setup_http_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = port;
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 24;
     cfg.stack_size = 16384;
-    ESP_LOGI(TAG, "HTTPD stack_size=%u", cfg.stack_size);
+    ESP_LOGI(TAG, "HTTPD stack_size=%u uri_handlers=%u", cfg.stack_size, cfg.max_uri_handlers);
 
     esp_err_t err = httpd_start(&s_http, &cfg);
     if (err != ESP_OK)
@@ -1304,10 +1314,35 @@ static esp_err_t setup_http_start(void)
         .user_ctx = NULL,
     };
 
-    httpd_register_uri_handler(s_http, &root);
-    httpd_register_uri_handler(s_http, &status);
-    httpd_register_uri_handler(s_http, &config);
-    web_fs_register_handlers(s_http);
+    err = register_setup_uri_checked(s_http, &root);
+    if (err != ESP_OK)
+    {
+        httpd_stop(s_http);
+        s_http = NULL;
+        return err;
+    }
+    err = register_setup_uri_checked(s_http, &status);
+    if (err != ESP_OK)
+    {
+        httpd_stop(s_http);
+        s_http = NULL;
+        return err;
+    }
+    err = register_setup_uri_checked(s_http, &config);
+    if (err != ESP_OK)
+    {
+        httpd_stop(s_http);
+        s_http = NULL;
+        return err;
+    }
+    err = web_fs_register_handlers(s_http);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "web fs handler registration failed: %s", esp_err_to_name(err));
+        httpd_stop(s_http);
+        s_http = NULL;
+        return err;
+    }
 
     return ESP_OK;
 }
