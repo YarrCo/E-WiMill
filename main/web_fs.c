@@ -54,6 +54,7 @@ static uint8_t s_upload_work_fallback[UPLOAD_WORK_SIZE];
 static char s_upload_tail[UPLOAD_TAIL_SIZE];
 static char s_upload_file_buf[32 * 1024];
 static file_queue_item_t s_queue_items_buf[FILE_QUEUE_ITEMS_MAX];
+static file_queue_fs_item_t s_fs_items_buf[FILE_QUEUE_ITEMS_MAX];
 
 static bool read_body(httpd_req_t *req, char *buf, size_t buf_len);
 static bool json_get_string(const char *body, const char *key, char *out, size_t out_len);
@@ -1159,17 +1160,64 @@ static void drain_body(httpd_req_t *req)
     }
 }
 
-static esp_err_t http_fs_list(httpd_req_t *req)
+static esp_err_t send_manifest_fs_list(httpd_req_t *req, const char *rel_path)
 {
-    if (!fs_gate(req))
+    bool complete = true;
+    size_t count = file_queue_list_manifest_dir(rel_path, s_fs_items_buf, FILE_QUEUE_ITEMS_MAX, &complete);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr_chunk(req, "{\"path\":\"");
+    httpd_resp_sendstr_chunk(req, rel_path);
+    httpd_resp_sendstr_chunk(req, "\",\"cached\":true,\"complete\":");
+    httpd_resp_sendstr_chunk(req, complete ? "true" : "false");
+    httpd_resp_sendstr_chunk(req, ",\"items\":[");
+
+    for (size_t i = 0; i < count && i < FILE_QUEUE_ITEMS_MAX; ++i)
     {
-        return ESP_OK;
+        const file_queue_fs_item_t *item = &s_fs_items_buf[i];
+        char safe_name[MAX_NAME_LEN];
+        char line[220];
+
+        if (i > 0)
+        {
+            httpd_resp_sendstr_chunk(req, ",");
+        }
+
+        json_escape(safe_name, sizeof(safe_name), item->name);
+        if (item->is_dir)
+        {
+            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"dir\",\"mtime\":%lld}",
+                     safe_name, (long long)item->mtime);
+        }
+        else
+        {
+            snprintf(line, sizeof(line), "{\"name\":\"%s\",\"type\":\"file\",\"size\":%lu,\"mtime\":%lld}",
+                     safe_name, (unsigned long)item->size_bytes, (long long)item->mtime);
+        }
+        httpd_resp_sendstr_chunk(req, line);
     }
 
+    httpd_resp_sendstr_chunk(req, "]}");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
+static esp_err_t http_fs_list(httpd_req_t *req)
+{
     char rel_path[MAX_PATH_LEN];
     if (!get_query_path(req, rel_path, sizeof(rel_path)))
     {
         send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        return ESP_OK;
+    }
+
+    if (msc_get_state() == MSC_STATE_USB_ATTACHED)
+    {
+        return send_manifest_fs_list(req, rel_path);
+    }
+
+    if (!fs_gate(req))
+    {
         return ESP_OK;
     }
 
@@ -1653,6 +1701,10 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                 goto cleanup;
             }
             apply_mtime_if_needed(full_path, mtime_ms);
+            if (!use_queue)
+            {
+                (void)file_queue_refresh_manifest_from_sd();
+            }
 
             httpd_resp_set_type(req, "application/json");
             httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
@@ -1874,6 +1926,10 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
         goto cleanup;
     }
     apply_mtime_if_needed(full_path, mtime_ms);
+    if (!use_queue)
+    {
+        (void)file_queue_refresh_manifest_from_sd();
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
     upload_ok = true;
@@ -2096,6 +2152,7 @@ static esp_err_t http_fs_mkdir(httpd_req_t *req)
     }
 
     httpd_resp_set_type(req, "application/json");
+    (void)file_queue_refresh_manifest_from_sd();
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
     fileop_unlock();
     return ESP_OK;
@@ -2103,10 +2160,6 @@ static esp_err_t http_fs_mkdir(httpd_req_t *req)
 
 static esp_err_t http_fs_delete(httpd_req_t *req)
 {
-    if (!fs_gate(req))
-    {
-        return ESP_OK;
-    }
     if (!fileop_try_lock(req))
     {
         drain_body(req);
@@ -2133,6 +2186,32 @@ static esp_err_t http_fs_delete(httpd_req_t *req)
     if (!normalize_path(path_raw, rel_path, sizeof(rel_path)) || strcmp(rel_path, "/") == 0)
     {
         send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+
+    if (msc_get_state() == MSC_STATE_USB_ATTACHED)
+    {
+        esp_err_t stage_err = file_queue_stage_delete(rel_path[0] == '/' ? rel_path + 1 : rel_path);
+        if (stage_err == ESP_ERR_INVALID_ARG || stage_err == ESP_ERR_INVALID_SIZE)
+        {
+            send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        }
+        else if (stage_err != ESP_OK)
+        {
+            send_json_error(req, "500 Internal Server Error", "{\"error\":\"DELETE_QUEUE_FAIL\"}");
+        }
+        else
+        {
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req, "{\"ok\":true,\"queued\":true}", HTTPD_RESP_USE_STRLEN);
+        }
+        fileop_unlock();
+        return ESP_OK;
+    }
+
+    if (!fs_gate(req))
+    {
         fileop_unlock();
         return ESP_OK;
     }
@@ -2167,6 +2246,7 @@ static esp_err_t http_fs_delete(httpd_req_t *req)
     }
 
     httpd_resp_set_type(req, "application/json");
+    (void)file_queue_refresh_manifest_from_sd();
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
     fileop_unlock();
     return ESP_OK;
@@ -2350,14 +2430,16 @@ static esp_err_t http_queue_delete(httpd_req_t *req)
     }
 
     char rel_path[FILE_QUEUE_PATH_LEN] = {0};
+    char state[FILE_QUEUE_STATE_LEN] = {0};
     if (!json_get_string(body, "path", rel_path, sizeof(rel_path)))
     {
         send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_REQUIRED\"}");
         fileop_unlock();
         return ESP_OK;
     }
+    (void)json_get_string(body, "state", state, sizeof(state));
 
-    esp_err_t err = file_queue_delete(rel_path);
+    esp_err_t err = file_queue_delete(rel_path, state[0] ? state : NULL);
     if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE)
     {
         send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
@@ -2378,6 +2460,7 @@ static esp_err_t http_queue_delete(httpd_req_t *req)
     }
 
     httpd_resp_set_type(req, "application/json");
+    (void)file_queue_refresh_manifest_from_sd();
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
     fileop_unlock();
     return ESP_OK;

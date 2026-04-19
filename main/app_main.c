@@ -8,6 +8,7 @@
 
 #include "button_longpress.h"
 #include "cli.h"
+#include "file_queue.h"
 #include "led_status.h"
 #include "msc.h"
 #include "server_client.h"
@@ -36,7 +37,13 @@ static void startup_task(void *ctx)
 {
     (void)ctx;
 
-    esp_err_t err = server_client_prepare_boot_snapshot();
+    esp_err_t err = file_queue_prepare_boot_manifest();
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Boot file manifest failed: %s", esp_err_to_name(err));
+    }
+
+    err = server_client_prepare_boot_snapshot();
     if (err != ESP_OK)
     {
         ESP_LOGW(TAG, "Boot file snapshot failed: %s", esp_err_to_name(err));

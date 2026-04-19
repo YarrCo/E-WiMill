@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <utime.h>
 
@@ -20,6 +21,10 @@
 #define FILE_QUEUE_MOUNT_POINT "/queuefs"
 #define FILE_QUEUE_PART_LABEL "storage"
 #define FILE_QUEUE_ROOT_DIR FILE_QUEUE_MOUNT_POINT "/inbox"
+#define FILE_QUEUE_MANIFEST_PATH FILE_QUEUE_MOUNT_POINT "/.sd_manifest"
+#define FILE_QUEUE_MANIFEST_TMP FILE_QUEUE_MOUNT_POINT "/.sd_manifest.part"
+#define FILE_QUEUE_DELETE_PATH FILE_QUEUE_MOUNT_POINT "/.delete_manifest"
+#define FILE_QUEUE_DELETE_TMP FILE_QUEUE_MOUNT_POINT "/.delete_manifest.part"
 
 typedef struct {
     SemaphoreHandle_t mutex;
@@ -74,15 +79,6 @@ static bool ends_with(const char *value, const char *suffix)
         return false;
     }
     return strcmp(value + value_len - suffix_len, suffix) == 0;
-}
-
-static bool should_skip_name(const char *name)
-{
-    return !name ||
-           strcmp(name, ".") == 0 ||
-           strcmp(name, "..") == 0 ||
-           ends_with(name, ".part") ||
-           ends_with(name, ".bak");
 }
 
 static bool copy_string(char *dst, size_t dst_len, const char *src)
@@ -176,6 +172,51 @@ static bool normalize_rel_path(const char *input, char *out, size_t out_len)
     return true;
 }
 
+static bool normalize_dir_query(const char *input, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) {
+        return false;
+    }
+    if (!input || input[0] == '\0' || strcmp(input, "/") == 0) {
+        if (out_len < 2) {
+            return false;
+        }
+        strcpy(out, "/");
+        return true;
+    }
+    return normalize_rel_path(input, out, out_len);
+}
+
+static bool manifest_is_immediate_child(const char *dir_path, const char *rel_path, char *out_name, size_t out_name_len)
+{
+    const char *tail = rel_path;
+    if (!dir_path || !rel_path || !out_name || out_name_len == 0) {
+        return false;
+    }
+
+    if (strcmp(dir_path, "/") != 0) {
+        size_t dir_len = strlen(dir_path);
+        if (strncmp(rel_path, dir_path, dir_len) != 0 || rel_path[dir_len] != '/') {
+            return false;
+        }
+        tail = rel_path + dir_len + 1;
+    }
+
+    if (*tail == '\0' || strchr(tail, '/') != NULL) {
+        return false;
+    }
+    return copy_string(out_name, out_name_len, tail);
+}
+
+static bool should_skip_queue_name(const char *name)
+{
+    return !name ||
+           strcmp(name, ".") == 0 ||
+           strcmp(name, "..") == 0 ||
+           ends_with(name, ".part") ||
+           ends_with(name, ".bak");
+}
+
 static esp_err_t ensure_dir_exists(const char *path)
 {
     struct stat st;
@@ -232,6 +273,25 @@ static esp_err_t ensure_parent_dirs_for_root(const char *full_path, const char *
     return ESP_OK;
 }
 
+static void prune_empty_dirs_under(const char *root_path, const char *file_path)
+{
+    char buf[FILE_QUEUE_PATH_LEN];
+    char *slash = NULL;
+
+    if (!root_path || !file_path || !copy_string(buf, sizeof(buf), file_path)) {
+        return;
+    }
+
+    slash = strrchr(buf, '/');
+    while (slash && strcmp(buf, root_path) != 0) {
+        *slash = '\0';
+        if (rmdir(buf) != 0) {
+            break;
+        }
+        slash = strrchr(buf, '/');
+    }
+}
+
 static esp_err_t ensure_backend_ready_locked(void)
 {
     if (s_queue.mounted) {
@@ -274,12 +334,85 @@ static esp_err_t ensure_backend_ready_locked(void)
     return ESP_OK;
 }
 
-static esp_err_t scan_dir_locked(const char *abs_dir,
-                                 const char *rel_dir,
-                                 file_queue_item_t *out_items,
-                                 size_t max_items,
-                                 size_t *io_count,
-                                 uint64_t *out_bytes)
+static bool manifest_write_line(FILE *fp, char type, uint64_t size_bytes, uint64_t mtime, const char *rel_path)
+{
+    if (!fp || !rel_path) {
+        return false;
+    }
+    return fprintf(fp, "%c\t%llu\t%llu\t%s\n",
+                   type,
+                   (unsigned long long)size_bytes,
+                   (unsigned long long)mtime,
+                   rel_path) > 0;
+}
+
+static bool manifest_parse_line(char *line,
+                                char *out_type,
+                                uint64_t *out_size,
+                                uint64_t *out_mtime,
+                                char *out_rel_path,
+                                size_t out_rel_len)
+{
+    char *type_tok = NULL;
+    char *size_tok = NULL;
+    char *mtime_tok = NULL;
+    char *path_tok = NULL;
+    char *saveptr = NULL;
+
+    if (!line || !out_type || !out_size || !out_mtime || !out_rel_path || out_rel_len == 0) {
+        return false;
+    }
+
+    type_tok = strtok_r(line, "\t\r\n", &saveptr);
+    size_tok = strtok_r(NULL, "\t\r\n", &saveptr);
+    mtime_tok = strtok_r(NULL, "\t\r\n", &saveptr);
+    path_tok = strtok_r(NULL, "\r\n", &saveptr);
+    if (!type_tok || !size_tok || !mtime_tok || !path_tok || type_tok[1] != '\0') {
+        return false;
+    }
+
+    *out_type = type_tok[0];
+    *out_size = strtoull(size_tok, NULL, 10);
+    *out_mtime = strtoull(mtime_tok, NULL, 10);
+    return copy_string(out_rel_path, out_rel_len, path_tok);
+}
+
+static bool delete_write_line(FILE *fp, uint64_t queued_at, const char *rel_path)
+{
+    if (!fp || !rel_path) {
+        return false;
+    }
+    return fprintf(fp, "%llu\t%s\n",
+                   (unsigned long long)queued_at,
+                   rel_path) > 0;
+}
+
+static bool delete_parse_line(char *line, uint64_t *out_queued_at, char *out_rel_path, size_t out_rel_len)
+{
+    char *ts_tok = NULL;
+    char *path_tok = NULL;
+    char *saveptr = NULL;
+
+    if (!line || !out_queued_at || !out_rel_path || out_rel_len == 0) {
+        return false;
+    }
+
+    ts_tok = strtok_r(line, "\t\r\n", &saveptr);
+    path_tok = strtok_r(NULL, "\r\n", &saveptr);
+    if (!ts_tok || !path_tok) {
+        return false;
+    }
+
+    *out_queued_at = strtoull(ts_tok, NULL, 10);
+    return copy_string(out_rel_path, out_rel_len, path_tok);
+}
+
+static esp_err_t scan_upload_dir_locked(const char *abs_dir,
+                                        const char *rel_dir,
+                                        file_queue_item_t *out_items,
+                                        size_t max_items,
+                                        size_t *io_count,
+                                        uint64_t *out_bytes)
 {
     DIR *dir = opendir(abs_dir);
     if (!dir) {
@@ -288,7 +421,7 @@ static esp_err_t scan_dir_locked(const char *abs_dir,
 
     struct dirent *ent = NULL;
     while ((ent = readdir(dir)) != NULL) {
-        if (should_skip_name(ent->d_name)) {
+        if (should_skip_queue_name(ent->d_name)) {
             continue;
         }
 
@@ -311,7 +444,7 @@ static esp_err_t scan_dir_locked(const char *abs_dir,
         }
 
         if (S_ISDIR(st.st_mode)) {
-            esp_err_t err = scan_dir_locked(child_abs, child_rel, out_items, max_items, io_count, out_bytes);
+            esp_err_t err = scan_upload_dir_locked(child_abs, child_rel, out_items, max_items, io_count, out_bytes);
             if (err != ESP_OK) {
                 closedir(dir);
                 return err;
@@ -343,11 +476,45 @@ static esp_err_t scan_dir_locked(const char *abs_dir,
     return ESP_OK;
 }
 
+static size_t scan_delete_manifest_locked(file_queue_item_t *out_items, size_t max_items, size_t start_index)
+{
+    FILE *fp = fopen(FILE_QUEUE_DELETE_PATH, "rb");
+    char line[FILE_QUEUE_PATH_LEN + 64];
+    size_t count = start_index;
+
+    if (!fp) {
+        return count;
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        uint64_t queued_at = 0;
+        char rel_path[FILE_QUEUE_PATH_LEN];
+        if (!delete_parse_line(line, &queued_at, rel_path, sizeof(rel_path))) {
+            continue;
+        }
+        if (out_items && count < max_items) {
+            file_queue_item_t *item = &out_items[count];
+            memset(item, 0, sizeof(*item));
+            copy_string(item->name, sizeof(item->name), rel_path);
+            copy_string(item->state, sizeof(item->state), "DELETE");
+            item->size_bytes = 0;
+            item->mtime = queued_at;
+        }
+        count++;
+    }
+
+    fclose(fp);
+    return count;
+}
+
 static void refresh_status_locked(void)
 {
+    size_t upload_count = 0;
+    size_t total_count = 0;
+    uint64_t upload_bytes = 0;
+
     s_queue.status.pending_count = 0;
     s_queue.status.pending_bytes = 0;
-    s_queue.status.failed_count = 0;
     s_queue.status.has_pending = false;
 
     if (!s_queue.mounted) {
@@ -356,13 +523,15 @@ static void refresh_status_locked(void)
         return;
     }
 
-    size_t count = 0;
-    uint64_t bytes = 0;
-    if (scan_dir_locked(FILE_QUEUE_ROOT_DIR, "", NULL, 0, &count, &bytes) == ESP_OK) {
-        s_queue.status.pending_count = (uint32_t)count;
-        s_queue.status.pending_bytes = bytes;
-        s_queue.status.has_pending = count > 0;
+    if (scan_upload_dir_locked(FILE_QUEUE_ROOT_DIR, "", NULL, 0, &upload_count, &upload_bytes) != ESP_OK) {
+        upload_count = 0;
+        upload_bytes = 0;
     }
+    total_count = scan_delete_manifest_locked(NULL, 0, upload_count);
+
+    s_queue.status.pending_count = (uint32_t)total_count;
+    s_queue.status.pending_bytes = upload_bytes;
+    s_queue.status.has_pending = total_count > 0;
     s_queue.status.initialized = true;
     s_queue.status.backend_ready = true;
 }
@@ -460,11 +629,7 @@ static esp_err_t copy_file_to_target(const char *src_path,
     return err;
 }
 
-static esp_err_t sync_dir_locked(const char *abs_dir,
-                                 const char *rel_dir,
-                                 const char *sd_root,
-                                 uint32_t *io_copied,
-                                 uint32_t *io_failed)
+static esp_err_t scan_sd_dir_to_manifest(FILE *fp, const char *abs_dir, const char *rel_dir)
 {
     DIR *dir = opendir(abs_dir);
     if (!dir) {
@@ -474,7 +639,260 @@ static esp_err_t sync_dir_locked(const char *abs_dir,
     struct dirent *ent = NULL;
     esp_err_t overall = ESP_OK;
     while ((ent = readdir(dir)) != NULL) {
-        if (should_skip_name(ent->d_name)) {
+        char child_abs[FILE_QUEUE_PATH_LEN];
+        char child_rel[FILE_QUEUE_PATH_LEN];
+        struct stat st;
+
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        if (!join_path(child_abs, sizeof(child_abs), abs_dir, ent->d_name)) {
+            overall = ESP_ERR_INVALID_SIZE;
+            continue;
+        }
+        if (rel_dir[0] == '\0') {
+            if (!copy_string(child_rel, sizeof(child_rel), ent->d_name)) {
+                overall = ESP_ERR_INVALID_SIZE;
+                continue;
+            }
+        } else if (!join_path(child_rel, sizeof(child_rel), rel_dir, ent->d_name)) {
+            overall = ESP_ERR_INVALID_SIZE;
+            continue;
+        }
+        if (stat(child_abs, &st) != 0) {
+            overall = ESP_FAIL;
+            continue;
+        }
+
+        if (S_ISDIR(st.st_mode)) {
+            if (!manifest_write_line(fp, 'D', 0, (uint64_t)st.st_mtime, child_rel)) {
+                overall = ESP_FAIL;
+                continue;
+            }
+            if (scan_sd_dir_to_manifest(fp, child_abs, child_rel) != ESP_OK) {
+                overall = ESP_FAIL;
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            if (!manifest_write_line(fp, 'F', (uint64_t)st.st_size, (uint64_t)st.st_mtime, child_rel)) {
+                overall = ESP_FAIL;
+            }
+        }
+    }
+
+    closedir(dir);
+    return overall;
+}
+
+static esp_err_t rebuild_manifest_from_sd_locked(void)
+{
+    FILE *fp = NULL;
+    esp_err_t err = ESP_OK;
+
+    if (!sdcard_is_mounted()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    unlink(FILE_QUEUE_MANIFEST_TMP);
+    fp = fopen(FILE_QUEUE_MANIFEST_TMP, "wb");
+    if (!fp) {
+        return ESP_FAIL;
+    }
+
+    err = scan_sd_dir_to_manifest(fp, sdcard_mount_point(), "");
+    if (fclose(fp) != 0 && err == ESP_OK) {
+        err = ESP_FAIL;
+    }
+    if (err != ESP_OK) {
+        unlink(FILE_QUEUE_MANIFEST_TMP);
+        return err;
+    }
+
+    unlink(FILE_QUEUE_MANIFEST_PATH);
+    if (rename(FILE_QUEUE_MANIFEST_TMP, FILE_QUEUE_MANIFEST_PATH) != 0) {
+        unlink(FILE_QUEUE_MANIFEST_TMP);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static bool delete_manifest_contains_locked(const char *rel_path)
+{
+    FILE *fp = fopen(FILE_QUEUE_DELETE_PATH, "rb");
+    char line[FILE_QUEUE_PATH_LEN + 64];
+
+    if (!fp) {
+        return false;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        uint64_t queued_at = 0;
+        char existing[FILE_QUEUE_PATH_LEN];
+        if (delete_parse_line(line, &queued_at, existing, sizeof(existing)) && strcmp(existing, rel_path) == 0) {
+            fclose(fp);
+            return true;
+        }
+    }
+    fclose(fp);
+    return false;
+}
+
+static esp_err_t append_delete_manifest_locked(const char *rel_path)
+{
+    FILE *fp = NULL;
+    time_t now = time(NULL);
+
+    if (delete_manifest_contains_locked(rel_path)) {
+        return ESP_OK;
+    }
+
+    fp = fopen(FILE_QUEUE_DELETE_PATH, "ab");
+    if (!fp) {
+        return ESP_FAIL;
+    }
+    if (!delete_write_line(fp, (uint64_t)now, rel_path)) {
+        fclose(fp);
+        return ESP_FAIL;
+    }
+    if (fclose(fp) != 0) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t remove_delete_manifest_entry_locked(const char *rel_path)
+{
+    FILE *src = fopen(FILE_QUEUE_DELETE_PATH, "rb");
+    FILE *dst = NULL;
+    char line[FILE_QUEUE_PATH_LEN + 64];
+    bool found = false;
+    esp_err_t err = ESP_OK;
+
+    if (!src) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    unlink(FILE_QUEUE_DELETE_TMP);
+    dst = fopen(FILE_QUEUE_DELETE_TMP, "wb");
+    if (!dst) {
+        fclose(src);
+        return ESP_FAIL;
+    }
+
+    while (fgets(line, sizeof(line), src) != NULL) {
+        char parse_buf[FILE_QUEUE_PATH_LEN + 64];
+        uint64_t queued_at = 0;
+        char existing[FILE_QUEUE_PATH_LEN];
+
+        if (!copy_string(parse_buf, sizeof(parse_buf), line) ||
+            !delete_parse_line(parse_buf, &queued_at, existing, sizeof(existing))) {
+            if (fputs(line, dst) == EOF) {
+                err = ESP_FAIL;
+            }
+            continue;
+        }
+
+        if (strcmp(existing, rel_path) == 0) {
+            found = true;
+            continue;
+        }
+        if (!delete_write_line(dst, queued_at, existing)) {
+            err = ESP_FAIL;
+        }
+    }
+
+    fclose(src);
+    if (fclose(dst) != 0 && err == ESP_OK) {
+        err = ESP_FAIL;
+    }
+    if (!found && err == ESP_OK) {
+        unlink(FILE_QUEUE_DELETE_TMP);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (err != ESP_OK) {
+        unlink(FILE_QUEUE_DELETE_TMP);
+        return err;
+    }
+    unlink(FILE_QUEUE_DELETE_PATH);
+    if (rename(FILE_QUEUE_DELETE_TMP, FILE_QUEUE_DELETE_PATH) != 0) {
+        unlink(FILE_QUEUE_DELETE_TMP);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t apply_delete_manifest_locked(const char *sd_root, uint32_t *io_deleted, uint32_t *io_failed)
+{
+    FILE *src = fopen(FILE_QUEUE_DELETE_PATH, "rb");
+    FILE *dst = NULL;
+    char line[FILE_QUEUE_PATH_LEN + 64];
+    esp_err_t overall = ESP_OK;
+
+    if (!src) {
+        return ESP_OK;
+    }
+
+    unlink(FILE_QUEUE_DELETE_TMP);
+    dst = fopen(FILE_QUEUE_DELETE_TMP, "wb");
+    if (!dst) {
+        fclose(src);
+        return ESP_FAIL;
+    }
+
+    while (fgets(line, sizeof(line), src) != NULL) {
+        uint64_t queued_at = 0;
+        char rel_path[FILE_QUEUE_PATH_LEN];
+        char full_path[FILE_QUEUE_PATH_LEN];
+        char parse_buf[FILE_QUEUE_PATH_LEN + 64];
+
+        if (!copy_string(parse_buf, sizeof(parse_buf), line) ||
+            !delete_parse_line(parse_buf, &queued_at, rel_path, sizeof(rel_path)) ||
+            !join_path(full_path, sizeof(full_path), sd_root, rel_path)) {
+            overall = ESP_FAIL;
+            if (io_failed) {
+                (*io_failed)++;
+            }
+            continue;
+        }
+
+        if (unlink(full_path) == 0 || errno == ENOENT) {
+            if (io_deleted) {
+                (*io_deleted)++;
+            }
+            continue;
+        }
+
+        overall = ESP_FAIL;
+        if (io_failed) {
+            (*io_failed)++;
+        }
+        if (!delete_write_line(dst, queued_at, rel_path)) {
+            overall = ESP_FAIL;
+        }
+    }
+
+    fclose(src);
+    fclose(dst);
+    unlink(FILE_QUEUE_DELETE_PATH);
+    if (rename(FILE_QUEUE_DELETE_TMP, FILE_QUEUE_DELETE_PATH) != 0) {
+        unlink(FILE_QUEUE_DELETE_TMP);
+        return ESP_FAIL;
+    }
+    return overall;
+}
+
+static esp_err_t sync_upload_dir_locked(const char *abs_dir,
+                                        const char *rel_dir,
+                                        const char *sd_root,
+                                        uint32_t *io_copied,
+                                        uint32_t *io_failed)
+{
+    DIR *dir = opendir(abs_dir);
+    if (!dir) {
+        return errno == ENOENT ? ESP_OK : ESP_FAIL;
+    }
+
+    struct dirent *ent = NULL;
+    esp_err_t overall = ESP_OK;
+    while ((ent = readdir(dir)) != NULL) {
+        if (should_skip_queue_name(ent->d_name)) {
             continue;
         }
 
@@ -497,7 +915,7 @@ static esp_err_t sync_dir_locked(const char *abs_dir,
         }
 
         if (S_ISDIR(st.st_mode)) {
-            esp_err_t err = sync_dir_locked(child_abs, child_rel, sd_root, io_copied, io_failed);
+            esp_err_t err = sync_upload_dir_locked(child_abs, child_rel, sd_root, io_copied, io_failed);
             if (err != ESP_OK) {
                 overall = err;
             }
@@ -511,8 +929,7 @@ static esp_err_t sync_dir_locked(const char *abs_dir,
 
         char dst_path[FILE_QUEUE_PATH_LEN];
         if (!join_path(dst_path, sizeof(dst_path), sd_root, child_rel) ||
-            ensure_parent_dirs_for_root(dst_path, sd_root) != ESP_OK)
-        {
+            ensure_parent_dirs_for_root(dst_path, sd_root) != ESP_OK) {
             overall = ESP_FAIL;
             if (io_failed) {
                 (*io_failed)++;
@@ -531,6 +948,7 @@ static esp_err_t sync_dir_locked(const char *abs_dir,
         }
 
         unlink(child_abs);
+        prune_empty_dirs_under(FILE_QUEUE_ROOT_DIR, child_abs);
         if (io_copied) {
             (*io_copied)++;
         }
@@ -594,6 +1012,10 @@ void file_queue_get_status(file_queue_status_t *out_status)
 
 size_t file_queue_get_items(file_queue_item_t *out_items, size_t max_items)
 {
+    size_t upload_count = 0;
+    uint64_t upload_bytes = 0;
+    size_t total_count = 0;
+
     if (out_items && max_items > 0) {
         memset(out_items, 0, sizeof(file_queue_item_t) * max_items);
     }
@@ -602,16 +1024,16 @@ size_t file_queue_get_items(file_queue_item_t *out_items, size_t max_items)
     }
 
     queue_lock();
-    size_t count = 0;
-    uint64_t bytes = 0;
-    if (scan_dir_locked(FILE_QUEUE_ROOT_DIR, "", out_items, max_items, &count, &bytes) != ESP_OK) {
-        count = 0;
+    if (scan_upload_dir_locked(FILE_QUEUE_ROOT_DIR, "", out_items, max_items, &upload_count, &upload_bytes) != ESP_OK) {
+        upload_count = 0;
+        upload_bytes = 0;
     }
-    s_queue.status.pending_count = (uint32_t)count;
-    s_queue.status.pending_bytes = bytes;
-    s_queue.status.has_pending = count > 0;
+    total_count = scan_delete_manifest_locked(out_items, max_items, upload_count);
+    s_queue.status.pending_count = (uint32_t)total_count;
+    s_queue.status.pending_bytes = upload_bytes;
+    s_queue.status.has_pending = total_count > 0;
     queue_unlock();
-    return count;
+    return total_count;
 }
 
 bool file_queue_has_pending(void)
@@ -619,6 +1041,121 @@ bool file_queue_has_pending(void)
     file_queue_status_t status = {0};
     file_queue_get_status(&status);
     return status.has_pending;
+}
+
+esp_err_t file_queue_prepare_boot_manifest(void)
+{
+    esp_err_t err = ESP_OK;
+
+    if (sdcard_is_mounted()) {
+        return file_queue_refresh_manifest_from_sd();
+    }
+
+    sdcard_set_mode(SDCARD_MODE_APP);
+    err = sdcard_mount();
+    if (err != ESP_OK) {
+        sdcard_set_mode(SDCARD_MODE_USB);
+        return err;
+    }
+
+    err = file_queue_refresh_manifest_from_sd();
+    if (sdcard_unmount() != ESP_OK) {
+        ESP_LOGW(TAG, "boot manifest unmount failed");
+    }
+    sdcard_set_mode(SDCARD_MODE_USB);
+    return err;
+}
+
+esp_err_t file_queue_refresh_manifest_from_sd(void)
+{
+    esp_err_t err = file_queue_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (!sdcard_is_mounted()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    queue_lock();
+    err = rebuild_manifest_from_sd_locked();
+    queue_unlock();
+    return err;
+}
+
+size_t file_queue_list_manifest_dir(const char *rel_path,
+                                    file_queue_fs_item_t *out_items,
+                                    size_t max_items,
+                                    bool *out_complete)
+{
+    FILE *fp = NULL;
+    char query_dir[FILE_QUEUE_PATH_LEN];
+    char line[FILE_QUEUE_PATH_LEN + 64];
+    size_t count = 0;
+    bool complete = true;
+
+    if (out_complete) {
+        *out_complete = true;
+    }
+    if (out_items && max_items > 0) {
+        memset(out_items, 0, sizeof(file_queue_fs_item_t) * max_items);
+    }
+    if (!normalize_dir_query(rel_path, query_dir, sizeof(query_dir))) {
+        if (out_complete) {
+            *out_complete = false;
+        }
+        return 0;
+    }
+    if (file_queue_init() != ESP_OK) {
+        if (out_complete) {
+            *out_complete = false;
+        }
+        return 0;
+    }
+
+    queue_lock();
+    fp = fopen(FILE_QUEUE_MANIFEST_PATH, "rb");
+    if (!fp) {
+        queue_unlock();
+        if (out_complete) {
+            *out_complete = false;
+        }
+        return 0;
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char parse_buf[FILE_QUEUE_PATH_LEN + 64];
+        char type = '\0';
+        uint64_t size_bytes = 0;
+        uint64_t mtime = 0;
+        char entry_rel[FILE_QUEUE_PATH_LEN];
+        char child_name[FILE_QUEUE_PATH_LEN];
+
+        if (!copy_string(parse_buf, sizeof(parse_buf), line) ||
+            !manifest_parse_line(parse_buf, &type, &size_bytes, &mtime, entry_rel, sizeof(entry_rel)) ||
+            !manifest_is_immediate_child(query_dir, entry_rel, child_name, sizeof(child_name))) {
+            continue;
+        }
+
+        if (out_items && count < max_items) {
+            file_queue_fs_item_t *item = &out_items[count];
+            memset(item, 0, sizeof(*item));
+            copy_string(item->name, sizeof(item->name), child_name);
+            item->is_dir = (type == 'D');
+            item->size_bytes = item->is_dir ? 0U : (uint32_t)size_bytes;
+            item->mtime = mtime;
+        } else if (out_items) {
+            complete = false;
+        }
+        count++;
+    }
+
+    fclose(fp);
+    queue_unlock();
+
+    if (out_complete) {
+        *out_complete = complete;
+    }
+    return out_items && count > max_items ? max_items : count;
 }
 
 esp_err_t file_queue_prepare_upload(const char *rel_path,
@@ -675,10 +1212,31 @@ esp_err_t file_queue_prepare_upload(const char *rel_path,
     return ESP_OK;
 }
 
-esp_err_t file_queue_delete(const char *rel_path)
+esp_err_t file_queue_stage_delete(const char *rel_path)
+{
+    char norm_rel[FILE_QUEUE_PATH_LEN];
+    esp_err_t err = ESP_OK;
+
+    if (!normalize_rel_path(rel_path, norm_rel, sizeof(norm_rel))) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    err = file_queue_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    queue_lock();
+    err = append_delete_manifest_locked(norm_rel);
+    refresh_status_locked();
+    queue_unlock();
+    return err;
+}
+
+esp_err_t file_queue_delete(const char *rel_path, const char *state)
 {
     char norm_rel[FILE_QUEUE_PATH_LEN];
     char abs_path[FILE_QUEUE_PATH_LEN];
+    bool prefer_delete = state && strcmp(state, "DELETE") == 0;
 
     if (!normalize_rel_path(rel_path, norm_rel, sizeof(norm_rel))) {
         return ESP_ERR_INVALID_ARG;
@@ -688,32 +1246,50 @@ esp_err_t file_queue_delete(const char *rel_path)
     }
 
     queue_lock();
-    if (!join_path(abs_path, sizeof(abs_path), FILE_QUEUE_ROOT_DIR, norm_rel)) {
-        queue_unlock();
-        return ESP_ERR_INVALID_SIZE;
+
+    if (!prefer_delete) {
+        if (!join_path(abs_path, sizeof(abs_path), FILE_QUEUE_ROOT_DIR, norm_rel)) {
+            queue_unlock();
+            return ESP_ERR_INVALID_SIZE;
+        }
+
+        struct stat st;
+        if (stat(abs_path, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) {
+                queue_unlock();
+                return ESP_ERR_INVALID_STATE;
+            }
+            if (unlink(abs_path) != 0) {
+                queue_unlock();
+                return ESP_FAIL;
+            }
+            prune_empty_dirs_under(FILE_QUEUE_ROOT_DIR, abs_path);
+            refresh_status_locked();
+            queue_unlock();
+            return ESP_OK;
+        }
     }
 
-    struct stat st;
-    if (stat(abs_path, &st) != 0) {
+    {
+        esp_err_t err = remove_delete_manifest_entry_locked(norm_rel);
+        if (err == ESP_OK) {
+            refresh_status_locked();
+            queue_unlock();
+            return ESP_OK;
+        }
         queue_unlock();
-        return ESP_ERR_NOT_FOUND;
+        return err;
     }
-    if (!S_ISREG(st.st_mode)) {
-        queue_unlock();
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (unlink(abs_path) != 0) {
-        queue_unlock();
-        return ESP_FAIL;
-    }
-
-    refresh_status_locked();
-    queue_unlock();
-    return ESP_OK;
 }
 
 esp_err_t file_queue_sync_to_sd(uint32_t *out_copied, uint32_t *out_failed)
 {
+    uint32_t copied = 0;
+    uint32_t failed = 0;
+    uint32_t deleted = 0;
+    esp_err_t err = ESP_OK;
+    const char *sd_root = NULL;
+
     if (out_copied) {
         *out_copied = 0;
     }
@@ -731,17 +1307,24 @@ esp_err_t file_queue_sync_to_sd(uint32_t *out_copied, uint32_t *out_failed)
     s_queue.status.sync_in_progress = true;
     refresh_status_locked();
 
-    uint32_t copied = 0;
-    uint32_t failed = 0;
-    const char *sd_root = sdcard_mount_point();
-    esp_err_t err = sync_dir_locked(FILE_QUEUE_ROOT_DIR, "", sd_root, &copied, &failed);
+    sd_root = sdcard_mount_point();
+    if (apply_delete_manifest_locked(sd_root, &deleted, &failed) != ESP_OK) {
+        err = ESP_FAIL;
+    }
+    if (sync_upload_dir_locked(FILE_QUEUE_ROOT_DIR, "", sd_root, &copied, &failed) != ESP_OK) {
+        err = ESP_FAIL;
+    }
+    if (rebuild_manifest_from_sd_locked() != ESP_OK) {
+        err = ESP_FAIL;
+    }
 
     s_queue.status.sync_in_progress = false;
+    s_queue.status.failed_count = failed;
     refresh_status_locked();
     queue_unlock();
 
     if (out_copied) {
-        *out_copied = copied;
+        *out_copied = copied + deleted;
     }
     if (out_failed) {
         *out_failed = failed;
