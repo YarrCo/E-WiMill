@@ -2290,6 +2290,13 @@ static esp_err_t http_queue_status_get(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t http_queue_list_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, "{\"count\":0,\"items\":[]}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
 esp_err_t web_fs_register_handlers(httpd_handle_t server)
 {
     if (!server)
@@ -2345,6 +2352,12 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
         .handler = http_queue_status_get,
         .user_ctx = NULL,
     };
+    httpd_uri_t queue_list = {
+        .uri = "/api/queue/list",
+        .method = HTTP_GET,
+        .handler = http_queue_list_get,
+        .user_ctx = NULL,
+    };
     httpd_uri_t usb_detach = {
         .uri = "/api/usb/detach",
         .method = HTTP_POST,
@@ -2391,6 +2404,7 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
     if ((err = register_uri_checked(server, &del_req)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &rename_req)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &queue_status)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &queue_list)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_detach)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_attach)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_trace)) != ESP_OK) return err;
