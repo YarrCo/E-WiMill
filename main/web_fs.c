@@ -1269,7 +1269,8 @@ static bool extract_filename(const char *header, char *out, size_t out_len)
 
 static esp_err_t http_fs_upload(httpd_req_t *req)
 {
-    if (!fs_gate(req))
+    bool use_queue = msc_get_state() == MSC_STATE_USB_ATTACHED;
+    if (!use_queue && !fs_gate(req))
     {
         drain_body(req);
         return ESP_OK;
@@ -1425,33 +1426,62 @@ static esp_err_t http_fs_upload(httpd_req_t *req)
                 send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_TOO_LONG\"}");
                 goto cleanup;
             }
-            if (!build_fs_path(rel_file, full_path, sizeof(full_path)))
+            if (use_queue)
             {
-                send_json_error(req, "500 Internal Server Error", "{\"error\":\"PATH_FAIL\"}");
-                goto cleanup;
-            }
-            struct stat st;
-            if (stat(full_path, &st) == 0)
-            {
-                if (S_ISDIR(st.st_mode))
+                esp_err_t prep = file_queue_prepare_upload(rel_file,
+                                                           overwrite,
+                                                           full_path,
+                                                           sizeof(full_path),
+                                                           tmp_path,
+                                                           sizeof(tmp_path),
+                                                           &target_exists);
+                if (prep == ESP_ERR_INVALID_ARG || prep == ESP_ERR_INVALID_SIZE)
                 {
-                    send_json_error(req, "409 Conflict", "{\"error\":\"IS_DIRECTORY\"}");
-                    goto cleanup;
+                    send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
                 }
-                if (!overwrite)
+                else if (prep == ESP_ERR_INVALID_STATE)
                 {
                     send_json_error(req, "409 Conflict", "{\"error\":\"FILE_EXISTS\"}");
+                }
+                else if (prep != ESP_OK)
+                {
+                    send_json_error(req, "500 Internal Server Error", "{\"error\":\"QUEUE_NOT_READY\"}");
+                }
+                if (prep != ESP_OK)
+                {
                     goto cleanup;
                 }
-                target_exists = true;
             }
-
-            if (!build_suffix_path(full_path, ".part", tmp_path, sizeof(tmp_path)))
+            else
             {
-                send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_TOO_LONG\"}");
-                goto cleanup;
+                if (!build_fs_path(rel_file, full_path, sizeof(full_path)))
+                {
+                    send_json_error(req, "500 Internal Server Error", "{\"error\":\"PATH_FAIL\"}");
+                    goto cleanup;
+                }
+                struct stat st;
+                if (stat(full_path, &st) == 0)
+                {
+                    if (S_ISDIR(st.st_mode))
+                    {
+                        send_json_error(req, "409 Conflict", "{\"error\":\"IS_DIRECTORY\"}");
+                        goto cleanup;
+                    }
+                    if (!overwrite)
+                    {
+                        send_json_error(req, "409 Conflict", "{\"error\":\"FILE_EXISTS\"}");
+                        goto cleanup;
+                    }
+                    target_exists = true;
+                }
+
+                if (!build_suffix_path(full_path, ".part", tmp_path, sizeof(tmp_path)))
+                {
+                    send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_TOO_LONG\"}");
+                    goto cleanup;
+                }
+                unlink(tmp_path);
             }
-            unlink(tmp_path);
 
             fp = fopen(tmp_path, "wb");
             if (!fp)
@@ -1659,7 +1689,8 @@ cleanup:
 
 static esp_err_t http_fs_upload_raw(httpd_req_t *req)
 {
-    if (!fs_gate(req))
+    bool use_queue = msc_get_state() == MSC_STATE_USB_ATTACHED;
+    if (!use_queue && !fs_gate(req))
     {
         drain_body(req);
         return ESP_OK;
@@ -1718,35 +1749,64 @@ static esp_err_t http_fs_upload_raw(httpd_req_t *req)
         goto cleanup;
     }
     char full_path[MAX_PATH_LEN];
-    if (!build_fs_path(rel_file, full_path, sizeof(full_path)))
-    {
-        send_json_error(req, "500 Internal Server Error", "{\"error\":\"PATH_FAIL\"}");
-        goto cleanup;
-    }
-    struct stat st;
-    if (stat(full_path, &st) == 0)
-    {
-        if (S_ISDIR(st.st_mode))
-        {
-            send_json_error(req, "409 Conflict", "{\"error\":\"IS_DIRECTORY\"}");
-            goto cleanup;
-        }
-        if (!overwrite)
-        {
-            send_json_error(req, "409 Conflict", "{\"error\":\"FILE_EXISTS\"}");
-            goto cleanup;
-        }
-        target_exists = true;
-    }
-
     char tmp_path[MAX_PATH_LEN] = {0};
     int64_t last_data_us = esp_timer_get_time();
-    if (!build_suffix_path(full_path, ".part", tmp_path, sizeof(tmp_path)))
+    if (use_queue)
     {
-        send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_TOO_LONG\"}");
-        goto cleanup;
+        esp_err_t prep = file_queue_prepare_upload(rel_file,
+                                                   overwrite,
+                                                   full_path,
+                                                   sizeof(full_path),
+                                                   tmp_path,
+                                                   sizeof(tmp_path),
+                                                   &target_exists);
+        if (prep == ESP_ERR_INVALID_ARG || prep == ESP_ERR_INVALID_SIZE)
+        {
+            send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        }
+        else if (prep == ESP_ERR_INVALID_STATE)
+        {
+            send_json_error(req, "409 Conflict", "{\"error\":\"FILE_EXISTS\"}");
+        }
+        else if (prep != ESP_OK)
+        {
+            send_json_error(req, "500 Internal Server Error", "{\"error\":\"QUEUE_NOT_READY\"}");
+        }
+        if (prep != ESP_OK)
+        {
+            goto cleanup;
+        }
     }
-    unlink(tmp_path);
+    else
+    {
+        if (!build_fs_path(rel_file, full_path, sizeof(full_path)))
+        {
+            send_json_error(req, "500 Internal Server Error", "{\"error\":\"PATH_FAIL\"}");
+            goto cleanup;
+        }
+        struct stat st;
+        if (stat(full_path, &st) == 0)
+        {
+            if (S_ISDIR(st.st_mode))
+            {
+                send_json_error(req, "409 Conflict", "{\"error\":\"IS_DIRECTORY\"}");
+                goto cleanup;
+            }
+            if (!overwrite)
+            {
+                send_json_error(req, "409 Conflict", "{\"error\":\"FILE_EXISTS\"}");
+                goto cleanup;
+            }
+            target_exists = true;
+        }
+
+        if (!build_suffix_path(full_path, ".part", tmp_path, sizeof(tmp_path)))
+        {
+            send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_TOO_LONG\"}");
+            goto cleanup;
+        }
+        unlink(tmp_path);
+    }
 
     int remaining = req->content_len;
     if (remaining <= 0)
@@ -2228,14 +2288,30 @@ static esp_err_t http_usb_detach(httpd_req_t *req)
         send_json_error(req, "423 Locked", "{\"error\":\"FILEOP_IN_PROGRESS\"}");
         return ESP_OK;
     }
+    if (!fileop_try_lock(req))
+    {
+        return ESP_OK;
+    }
     esp_err_t err = msc_detach();
     httpd_resp_set_type(req, "application/json");
     if (err == ESP_OK)
     {
-        httpd_resp_send(req, "{\"ok\":true,\"mode\":\"DETACHED\"}", HTTPD_RESP_USE_STRLEN);
+        uint32_t synced = 0;
+        uint32_t failed = 0;
+        esp_err_t sync_err = file_queue_sync_to_sd(&synced, &failed);
+        char resp[128];
+        snprintf(resp,
+                 sizeof(resp),
+                 "{\"ok\":%s,\"mode\":\"DETACHED\",\"synced\":%u,\"failed\":%u}",
+                 (sync_err == ESP_OK) ? "true" : "false",
+                 (unsigned)synced,
+                 (unsigned)failed);
+        httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+        fileop_unlock();
         return ESP_OK;
     }
     httpd_resp_send(req, "{\"ok\":false,\"error\":\"DETACH_FAIL\"}", HTTPD_RESP_USE_STRLEN);
+    fileop_unlock();
     return ESP_OK;
 }
 
@@ -2254,6 +2330,56 @@ static esp_err_t http_usb_attach(httpd_req_t *req)
         return ESP_OK;
     }
     httpd_resp_send(req, "{\"ok\":false,\"error\":\"ATTACH_FAIL\"}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+static esp_err_t http_queue_delete(httpd_req_t *req)
+{
+    if (!fileop_try_lock(req))
+    {
+        drain_body(req);
+        return ESP_OK;
+    }
+
+    char body[MAX_BODY_LEN];
+    if (!read_body(req, body, sizeof(body)))
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_BODY\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+
+    char rel_path[FILE_QUEUE_PATH_LEN] = {0};
+    if (!json_get_string(body, "path", rel_path, sizeof(rel_path)))
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"PATH_REQUIRED\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+
+    esp_err_t err = file_queue_delete(rel_path);
+    if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE)
+    {
+        send_json_error(req, "400 Bad Request", "{\"error\":\"BAD_PATH\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+    if (err == ESP_ERR_NOT_FOUND)
+    {
+        send_json_error(req, "404 Not Found", "{\"error\":\"NOT_FOUND\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+    if (err != ESP_OK)
+    {
+        send_json_error(req, "500 Internal Server Error", "{\"error\":\"DELETE_FAIL\"}");
+        fileop_unlock();
+        return ESP_OK;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    fileop_unlock();
     return ESP_OK;
 }
 
@@ -2400,6 +2526,12 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
         .handler = http_queue_list_get,
         .user_ctx = NULL,
     };
+    httpd_uri_t queue_delete = {
+        .uri = "/api/queue/delete",
+        .method = HTTP_POST,
+        .handler = http_queue_delete,
+        .user_ctx = NULL,
+    };
     httpd_uri_t usb_detach = {
         .uri = "/api/usb/detach",
         .method = HTTP_POST,
@@ -2447,6 +2579,7 @@ esp_err_t web_fs_register_handlers(httpd_handle_t server)
     if ((err = register_uri_checked(server, &rename_req)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &queue_status)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &queue_list)) != ESP_OK) return err;
+    if ((err = register_uri_checked(server, &queue_delete)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_detach)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_attach)) != ESP_OK) return err;
     if ((err = register_uri_checked(server, &usb_trace)) != ESP_OK) return err;

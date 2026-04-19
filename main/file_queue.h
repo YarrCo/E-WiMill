@@ -6,7 +6,8 @@
 
 #include "esp_err.h"
 
-#define FILE_QUEUE_NAME_LEN 96
+#define FILE_QUEUE_PATH_LEN 256
+#define FILE_QUEUE_NAME_LEN FILE_QUEUE_PATH_LEN
 #define FILE_QUEUE_STATE_LEN 16
 #define FILE_QUEUE_ITEMS_MAX 32
 
@@ -32,3 +33,12 @@ void file_queue_deinit(void);
 void file_queue_get_status(file_queue_status_t *out_status);
 size_t file_queue_get_items(file_queue_item_t *out_items, size_t max_items);
 bool file_queue_has_pending(void);
+esp_err_t file_queue_prepare_upload(const char *rel_path,
+                                    bool overwrite,
+                                    char *out_full_path,
+                                    size_t out_full_len,
+                                    char *out_tmp_path,
+                                    size_t out_tmp_len,
+                                    bool *out_target_exists);
+esp_err_t file_queue_delete(const char *rel_path);
+esp_err_t file_queue_sync_to_sd(uint32_t *out_copied, uint32_t *out_failed);
