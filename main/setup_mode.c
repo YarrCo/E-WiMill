@@ -1099,9 +1099,6 @@ static const char k_index_html[] =
 static esp_err_t http_root_get(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-    httpd_resp_set_hdr(req, "Pragma", "no-cache");
-    httpd_resp_set_hdr(req, "Expires", "0");
     httpd_resp_send(req, k_index_html, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
