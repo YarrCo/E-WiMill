@@ -53,6 +53,7 @@ static uint8_t s_upload_recv_fallback[UPLOAD_RECV_BUF_SIZE];
 static uint8_t s_upload_work_fallback[UPLOAD_WORK_SIZE];
 static char s_upload_tail[UPLOAD_TAIL_SIZE];
 static char s_upload_file_buf[32 * 1024];
+static file_queue_item_t s_queue_items_buf[FILE_QUEUE_ITEMS_MAX];
 
 static bool read_body(httpd_req_t *req, char *buf, size_t buf_len);
 static bool json_get_string(const char *body, const char *key, char *out, size_t out_len);
@@ -2292,8 +2293,49 @@ static esp_err_t http_queue_status_get(httpd_req_t *req)
 
 static esp_err_t http_queue_list_get(httpd_req_t *req)
 {
+    size_t count = file_queue_get_items(s_queue_items_buf, FILE_QUEUE_ITEMS_MAX);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *items = cJSON_CreateArray();
+    if (!root || !items)
+    {
+        cJSON_Delete(root);
+        cJSON_Delete(items);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+
+    cJSON_AddNumberToObject(root, "count", count);
+    cJSON_AddItemToObject(root, "items", items);
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        const file_queue_item_t *entry = &s_queue_items_buf[i];
+        cJSON *item = cJSON_CreateObject();
+        if (!item)
+        {
+            cJSON_Delete(root);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+            return ESP_FAIL;
+        }
+        cJSON_AddStringToObject(item, "name", entry->name);
+        cJSON_AddStringToObject(item, "state", entry->state);
+        cJSON_AddNumberToObject(item, "size_bytes", entry->size_bytes);
+        cJSON_AddNumberToObject(item, "mtime", (double)entry->mtime);
+        cJSON_AddItemToArray(items, item);
+    }
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"count\":0,\"items\":[]}", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
     return ESP_OK;
 }
 
