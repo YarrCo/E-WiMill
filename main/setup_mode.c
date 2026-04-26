@@ -40,6 +40,8 @@ static bool s_sta_connected = false;
 static bool s_sta_task_running = false;
 static bool s_sta_only_mode = false;
 static bool s_wifi_scan_running = false;
+static bool s_sta_recovery_pending = false;
+static bool s_sta_recovery_running = false;
 static httpd_handle_t s_http = NULL;
 static uint16_t s_http_port = 0;
 static esp_netif_t *s_ap_netif = NULL;
@@ -55,6 +57,7 @@ static int s_sta_rssi = 0;
 static esp_timer_handle_t s_sta_timer = NULL;
 static esp_timer_handle_t s_apply_timer = NULL;
 static esp_timer_handle_t s_reboot_timer = NULL;
+static esp_timer_handle_t s_sta_recovery_timer = NULL;
 static wimill_config_t s_cfg;
 static SemaphoreHandle_t s_cfg_mutex = NULL;
 static SemaphoreHandle_t s_state_mutex = NULL;
@@ -62,6 +65,7 @@ static SemaphoreHandle_t s_state_mutex = NULL;
 static esp_err_t setup_http_start(void);
 static bool start_sta_connect_async(void);
 static void schedule_sta_connect(void);
+static void schedule_sta_recovery(void);
 static esp_err_t setup_wifi_init_base(void);
 static esp_err_t setup_sta_only_start(void);
 static esp_err_t http_wifi_profiles_get(httpd_req_t *req);
@@ -275,6 +279,7 @@ static void sta_connect_timeout_cb(void *arg)
     if (s_sta_only_mode)
     {
         led_status_set_wifi(false);
+        schedule_sta_recovery();
         return;
     }
     if (s_ap_cfg_valid)
@@ -308,10 +313,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
             cfg_lock();
             has_ssid = (s_cfg.sta_ssid[0] != '\0');
             cfg_unlock();
-            if (has_ssid && !start_sta_connect_async())
-            {
-                ESP_LOGW(TAG, "STA reconnect already pending");
-            }
+            if (has_ssid)
+                schedule_sta_recovery();
             return;
         }
         if (s_ap_cfg_valid)
@@ -343,6 +346,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         }
         if (s_sta_timer)
             esp_timer_stop(s_sta_timer);
+        if (s_sta_recovery_timer)
+            esp_timer_stop(s_sta_recovery_timer);
+        state_lock();
+        s_sta_recovery_pending = false;
+        s_sta_recovery_running = false;
+        state_unlock();
         cfg_lock();
         strncpy(s_cfg.last_sta_ip, ip_str, sizeof(s_cfg.last_sta_ip));
         s_cfg.last_sta_ip[sizeof(s_cfg.last_sta_ip) - 1] = '\0';
@@ -523,6 +532,71 @@ static esp_err_t ensure_wifi_scan_mode(void)
     return ESP_ERR_INVALID_STATE;
 }
 
+static int select_best_visible_wifi_profile(wimill_config_t *cfg_snapshot, int *out_rssi)
+{
+    enum
+    {
+        WIFI_SCAN_LIMIT = 24
+    };
+    wifi_ap_record_t records[WIFI_SCAN_LIMIT];
+    uint16_t count = WIFI_SCAN_LIMIT;
+    int best_index = -1;
+    int best_rssi = -127;
+    esp_err_t err;
+
+    if (!cfg_snapshot)
+        return -1;
+
+    err = ensure_wifi_scan_mode();
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "recovery scan mode failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+
+    led_status_set_wifi_scan(true);
+    err = esp_wifi_scan_start(NULL, true);
+    if (err != ESP_OK)
+    {
+        led_status_set_wifi_scan(false);
+        ESP_LOGW(TAG, "recovery scan start failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+
+    memset(records, 0, sizeof(records));
+    err = esp_wifi_scan_get_ap_records(&count, records);
+    led_status_set_wifi_scan(false);
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "recovery scan read failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+
+    for (uint16_t i = 0; i < count; ++i)
+    {
+        const char *ssid = (const char *)records[i].ssid;
+        if (!ssid || ssid[0] == '\0')
+            continue;
+        for (int p = 0; p < CONFIG_WIFI_PROFILE_MAX; ++p)
+        {
+            const wifi_profile_t *profile = &cfg_snapshot->wifi_profiles[p];
+            if (!profile->valid || profile->ssid[0] == '\0')
+                continue;
+            if (strcmp(profile->ssid, ssid) != 0)
+                continue;
+            if (best_index < 0 || records[i].rssi > best_rssi)
+            {
+                best_index = p;
+                best_rssi = records[i].rssi;
+            }
+        }
+    }
+
+    if (out_rssi)
+        *out_rssi = best_rssi;
+    return best_index;
+}
+
 static esp_err_t sta_connect_start(void)
 {
     cfg_lock();
@@ -615,6 +689,99 @@ static bool start_sta_connect_async(void)
         return false;
     }
     return true;
+}
+
+static void sta_recovery_task(void *arg)
+{
+    (void)arg;
+    wimill_config_t next;
+    int best_index = -1;
+    int best_rssi = -127;
+    bool has_ssid = false;
+
+    cfg_lock();
+    next = s_cfg;
+    has_ssid = (next.sta_ssid[0] != '\0');
+    cfg_unlock();
+
+    if (has_ssid)
+    {
+        best_index = select_best_visible_wifi_profile(&next, &best_rssi);
+        if (best_index >= 0 && best_index < CONFIG_WIFI_PROFILE_MAX && next.wifi_profile_active != best_index)
+        {
+            if (config_wifi_profile_activate(&next, (uint8_t)best_index) == ESP_OK && config_save(&next) == ESP_OK)
+            {
+                cfg_lock();
+                s_cfg = next;
+                cfg_unlock();
+                ESP_LOGI(TAG, "STA recovery switched to profile %d (%s, RSSI=%d)", best_index, next.sta_ssid, best_rssi);
+            }
+        }
+        else if (best_index >= 0)
+        {
+            ESP_LOGI(TAG, "STA recovery retrying active profile %d (%s, RSSI=%d)",
+                     (int)next.wifi_profile_active, next.sta_ssid, best_rssi);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "STA recovery found no visible saved networks, retrying active profile");
+        }
+
+        start_sta_connect_async();
+    }
+
+    state_lock();
+    s_sta_recovery_running = false;
+    s_sta_recovery_pending = false;
+    state_unlock();
+    vTaskDelete(NULL);
+}
+
+static void sta_recovery_timer_cb(void *arg)
+{
+    (void)arg;
+    state_lock();
+    if (s_sta_recovery_running)
+    {
+        state_unlock();
+        return;
+    }
+    s_sta_recovery_running = true;
+    state_unlock();
+
+    if (xTaskCreate(sta_recovery_task, "sta_recovery", 6144, NULL, 5, NULL) != pdPASS)
+    {
+        state_lock();
+        s_sta_recovery_running = false;
+        s_sta_recovery_pending = false;
+        state_unlock();
+    }
+}
+
+static void schedule_sta_recovery(void)
+{
+    bool busy = false;
+    state_lock();
+    busy = s_sta_recovery_pending || s_sta_recovery_running;
+    if (!busy)
+        s_sta_recovery_pending = true;
+    state_unlock();
+    if (busy)
+        return;
+
+    if (!s_sta_recovery_timer)
+    {
+        const esp_timer_create_args_t args = {
+            .callback = sta_recovery_timer_cb,
+            .name = "sta_recover",
+            .skip_unhandled_events = true};
+        esp_timer_create(&args, &s_sta_recovery_timer);
+    }
+    if (s_sta_recovery_timer)
+    {
+        esp_timer_stop(s_sta_recovery_timer);
+        esp_timer_start_once(s_sta_recovery_timer, 1500 * 1000ULL);
+    }
 }
 
 static void apply_timer_cb(void *arg)
@@ -1181,7 +1348,7 @@ static const char k_index_html[] =
     "tr.onclick=()=>{selectedWifiProfile=(selectedWifiProfile===i.index?-1:i.index);refreshWifiProfiles();};tb.appendChild(tr);});updateWifiProfileButtons();}catch(e){console.error(e);}}"
     "async function useWifiProfile(){if(selectedWifiProfile<0)return;const msg=document.getElementById('saveMsg');msg.textContent='ACTIVATING PROFILE...';"
     "const r=await fetch('/api/wifi/profile/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:selectedWifiProfile})});const j=await r.json();"
-    "msg.textContent=j.ok?'PROFILE ACTIVATED':'ERROR: '+(j.error||'failed');if(j.ok){selectedWifiProfile=-1;filled=false;await updateStatus();await refreshWifiProfiles();}}"
+    "msg.textContent=j.ok?(j.reboot?'PROFILE ACTIVATED. REBOOTING...':'PROFILE ACTIVATED'):'ERROR: '+(j.error||'failed');if(j.ok){selectedWifiProfile=-1;filled=false;await updateStatus();await refreshWifiProfiles();}}"
     "async function deleteWifiProfile(){if(selectedWifiProfile<0)return;if(!confirm('DELETE SELECTED WIFI PROFILE?'))return;const msg=document.getElementById('saveMsg');msg.textContent='DELETING PROFILE...';"
     "const r=await fetch('/api/wifi/profile/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:selectedWifiProfile})});const j=await r.json();"
     "msg.textContent=j.ok?'PROFILE DELETED':'ERROR: '+(j.error||'failed');if(j.ok){selectedWifiProfile=-1;filled=false;await updateStatus();await refreshWifiProfiles();}}"
@@ -1671,6 +1838,7 @@ static esp_err_t http_wifi_profile_activate(httpd_req_t *req)
     int index = -1;
     wimill_config_t next;
     esp_err_t err;
+    bool reboot_required = false;
 
     if (!read_json_body(req, body, sizeof(body)) || !json_get_int_value(body, "index", &index))
     {
@@ -1699,10 +1867,16 @@ static esp_err_t http_wifi_profile_activate(httpd_req_t *req)
     s_cfg = next;
     cfg_unlock();
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    reboot_required = (next.wifi_boot_mode == WIFI_BOOT_STA && next.sta_ssid[0] != '\0');
+    httpd_resp_send(req,
+                    reboot_required ? "{\"ok\":true,\"reboot\":true}" : "{\"ok\":true,\"reboot\":false}",
+                    HTTPD_RESP_USE_STRLEN);
     if (next.wifi_boot_mode == WIFI_BOOT_STA && next.sta_ssid[0] != '\0')
     {
-        schedule_sta_connect();
+        if (reboot_required)
+            schedule_reboot_ms(500);
+        else
+            schedule_sta_connect();
     }
     return ESP_OK;
 }
@@ -1790,9 +1964,11 @@ static esp_err_t http_wifi_scan_post(httpd_req_t *req)
         return ESP_OK;
     }
 
+    led_status_set_wifi_scan(true);
     err = esp_wifi_scan_start(NULL, true);
     if (err != ESP_OK)
     {
+        led_status_set_wifi_scan(false);
         state_lock();
         s_wifi_scan_running = false;
         state_unlock();
@@ -1803,6 +1979,7 @@ static esp_err_t http_wifi_scan_post(httpd_req_t *req)
     }
 
     err = esp_wifi_scan_get_ap_records(&count, records);
+    led_status_set_wifi_scan(false);
     if (err != ESP_OK)
     {
         state_lock();

@@ -16,6 +16,7 @@ static TaskHandle_t s_led_task = NULL;
 static bool s_setup_active = false;
 static bool s_setup_entry_pending = false;
 static bool s_wifi_disconnected = false;
+static bool s_wifi_scanning = false;
 static bool s_queue_pending = false;
 static bool s_queue_syncing = false;
 
@@ -113,6 +114,10 @@ static void led_task(void *arg)
             blink_pattern(96, 0, 24, 200, 800);
             continue;
         }
+        if (s_wifi_scanning) {
+            blink_pattern(0, 56, 72, 120, 120);
+            continue;
+        }
         if (s_queue_syncing) {
             blink_pattern(72, 56, 0, 100, 100);
             continue;
@@ -144,6 +149,9 @@ static void led_task(void *arg)
             break;
         case LED_STATE_WIFI_DISCONNECTED:
             blink_pattern(96, 0, 24, 200, 800);
+            break;
+        case LED_STATE_WIFI_SCANNING:
+            blink_pattern(0, 56, 72, 120, 120);
             break;
         default:
             vTaskDelay(pdMS_TO_TICKS(500));
@@ -199,6 +207,11 @@ void led_status_set_setup(bool active)
 void led_status_set_wifi(bool connected)
 {
     s_wifi_disconnected = !connected;
+}
+
+void led_status_set_wifi_scan(bool active)
+{
+    s_wifi_scanning = active;
 }
 
 void led_status_set_queue(bool pending, bool syncing)
