@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -25,6 +26,8 @@ typedef struct {
     char ssid[CONFIG_STA_SSID_LEN];
     char psk[CONFIG_STA_PSK_LEN];
     uint8_t valid;
+    uint8_t preferred_bssid[6];
+    uint8_t has_preferred_bssid;
 } wifi_profile_t;
 
 typedef struct {
@@ -48,6 +51,7 @@ void config_normalize(wimill_config_t *cfg);
 int config_wifi_profile_count(const wimill_config_t *cfg);
 esp_err_t config_wifi_profile_upsert(wimill_config_t *cfg, const char *ssid, const char *psk, int *out_index);
 esp_err_t config_wifi_profile_activate(wimill_config_t *cfg, uint8_t index);
+esp_err_t config_wifi_profile_set_bssid(wimill_config_t *cfg, uint8_t index, const uint8_t *bssid, bool enable);
 esp_err_t config_wifi_profile_delete(wimill_config_t *cfg, uint8_t index);
 esp_err_t config_load(wimill_config_t *cfg);
 esp_err_t config_save(const wimill_config_t *cfg);

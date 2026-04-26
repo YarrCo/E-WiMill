@@ -8,6 +8,12 @@
 static const char *k_namespace = "wimill";
 static const uint8_t k_no_active_profile = 0xFF;
 
+typedef struct {
+    char ssid[CONFIG_STA_SSID_LEN];
+    char psk[CONFIG_STA_PSK_LEN];
+    uint8_t valid;
+} legacy_wifi_profile_t;
+
 static void copy_str(char *dst, size_t dst_len, const char *src)
 {
     if (!dst || dst_len == 0) {
@@ -52,6 +58,19 @@ static void clear_profile_slot(wifi_profile_t *profile)
         return;
     }
     memset(profile, 0, sizeof(*profile));
+}
+
+static void migrate_legacy_profiles(wifi_profile_t *dst, const legacy_wifi_profile_t *src, size_t count)
+{
+    size_t limit = count < CONFIG_WIFI_PROFILE_MAX ? count : CONFIG_WIFI_PROFILE_MAX;
+    size_t i;
+    for (i = 0; i < limit; ++i) {
+        memset(&dst[i], 0, sizeof(dst[i]));
+        copy_str(dst[i].ssid, sizeof(dst[i].ssid), src[i].ssid);
+        copy_str(dst[i].psk, sizeof(dst[i].psk), src[i].psk);
+        dst[i].valid = src[i].valid;
+        dst[i].has_preferred_bssid = 0;
+    }
 }
 
 void config_normalize(wimill_config_t *cfg)
@@ -171,6 +190,26 @@ esp_err_t config_wifi_profile_activate(wimill_config_t *cfg, uint8_t index)
         return ESP_ERR_INVALID_ARG;
     }
     cfg->wifi_profile_active = index;
+    config_normalize(cfg);
+    return ESP_OK;
+}
+
+esp_err_t config_wifi_profile_set_bssid(wimill_config_t *cfg, uint8_t index, const uint8_t *bssid, bool enable)
+{
+    if (!cfg || !valid_profile_index(index) || !cfg->wifi_profiles[index].valid ||
+        cfg->wifi_profiles[index].ssid[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (enable) {
+        if (!bssid) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        memcpy(cfg->wifi_profiles[index].preferred_bssid, bssid, 6);
+        cfg->wifi_profiles[index].has_preferred_bssid = 1;
+    } else {
+        memset(cfg->wifi_profiles[index].preferred_bssid, 0, sizeof(cfg->wifi_profiles[index].preferred_bssid));
+        cfg->wifi_profiles[index].has_preferred_bssid = 0;
+    }
     config_normalize(cfg);
     return ESP_OK;
 }
@@ -313,8 +352,21 @@ esp_err_t config_load(wimill_config_t *cfg)
     }
 
     {
-        size_t required = sizeof(cfg->wifi_profiles);
-        err = nvs_get_blob(nvs, "wifi_prof", cfg->wifi_profiles, &required);
+        size_t required = 0;
+        err = nvs_get_blob(nvs, "wifi_prof", NULL, &required);
+        if (err == ESP_OK) {
+            if (required == sizeof(cfg->wifi_profiles)) {
+                err = nvs_get_blob(nvs, "wifi_prof", cfg->wifi_profiles, &required);
+            } else if (required == sizeof(legacy_wifi_profile_t) * CONFIG_WIFI_PROFILE_MAX) {
+                legacy_wifi_profile_t legacy[CONFIG_WIFI_PROFILE_MAX];
+                err = nvs_get_blob(nvs, "wifi_prof", legacy, &required);
+                if (err == ESP_OK) {
+                    migrate_legacy_profiles(cfg->wifi_profiles, legacy, CONFIG_WIFI_PROFILE_MAX);
+                }
+            } else {
+                err = ESP_ERR_NVS_INVALID_LENGTH;
+            }
+        }
         if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
             nvs_close(nvs);
             return err;
