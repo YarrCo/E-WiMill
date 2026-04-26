@@ -39,6 +39,7 @@ static bool s_sta_connecting = false;
 static bool s_sta_connected = false;
 static bool s_sta_task_running = false;
 static bool s_sta_only_mode = false;
+static bool s_wifi_scan_running = false;
 static httpd_handle_t s_http = NULL;
 static uint16_t s_http_port = 0;
 static esp_netif_t *s_ap_netif = NULL;
@@ -67,6 +68,7 @@ static esp_err_t http_wifi_profiles_get(httpd_req_t *req);
 static esp_err_t http_wifi_profile_save(httpd_req_t *req);
 static esp_err_t http_wifi_profile_activate(httpd_req_t *req);
 static esp_err_t http_wifi_profile_delete(httpd_req_t *req);
+static esp_err_t http_wifi_scan_post(httpd_req_t *req);
 
 static esp_err_t register_setup_uri_checked(httpd_handle_t server, const httpd_uri_t *uri)
 {
@@ -405,6 +407,12 @@ static esp_err_t setup_wifi_start(void)
         if (!s_ap_netif)
             return ESP_FAIL;
     }
+    if (!s_sta_netif)
+    {
+        s_sta_netif = esp_netif_create_default_wifi_sta();
+        if (!s_sta_netif)
+            return ESP_FAIL;
+    }
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
     snprintf(s_ap_ssid, sizeof(s_ap_ssid), "E-WiMill-%02X%02X", mac[4], mac[5]);
@@ -418,7 +426,7 @@ static esp_err_t setup_wifi_start(void)
     if (strlen(AP_PASS) == 0)
         s_ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
     s_ap_cfg_valid = true;
-    err = esp_wifi_set_mode(WIFI_MODE_AP);
+    err = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (err != ESP_OK)
         return err;
     err = esp_wifi_set_config(WIFI_IF_AP, &s_ap_cfg);
@@ -462,6 +470,57 @@ static esp_err_t setup_sta_only_start(void)
     if (!start_sta_connect_async())
         return ESP_ERR_INVALID_STATE;
     return ESP_OK;
+}
+
+static const char *wifi_auth_mode_name(wifi_auth_mode_t mode)
+{
+    switch (mode)
+    {
+    case WIFI_AUTH_OPEN:
+        return "OPEN";
+    case WIFI_AUTH_WEP:
+        return "WEP";
+    case WIFI_AUTH_WPA_PSK:
+        return "WPA";
+    case WIFI_AUTH_WPA2_PSK:
+        return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:
+        return "WPA/WPA2";
+    case WIFI_AUTH_WPA2_ENTERPRISE:
+        return "WPA2-ENT";
+    case WIFI_AUTH_WPA3_PSK:
+        return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+        return "WPA2/WPA3";
+    case WIFI_AUTH_WAPI_PSK:
+        return "WAPI";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static esp_err_t ensure_wifi_scan_mode(void)
+{
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err != ESP_OK)
+        return err;
+
+    if (mode == WIFI_MODE_STA || mode == WIFI_MODE_APSTA)
+        return ESP_OK;
+
+    if (mode == WIFI_MODE_AP)
+    {
+        if (!s_sta_netif)
+        {
+            s_sta_netif = esp_netif_create_default_wifi_sta();
+            if (!s_sta_netif)
+                return ESP_FAIL;
+        }
+        return esp_wifi_set_mode(WIFI_MODE_APSTA);
+    }
+
+    return ESP_ERR_INVALID_STATE;
 }
 
 static esp_err_t sta_connect_start(void)
@@ -895,6 +954,14 @@ static const char k_index_html[] =
     ".wifi-profiles td{border-bottom:1px solid rgba(0,243,255,0.16);}"
     ".wifi-profiles tr.active td:first-child{color:var(--green);}"
     ".wifi-profiles tr.selected{box-shadow:inset 0 0 0 1px rgba(255,0,255,0.45);}"
+    ".wifi-scan-cards{display:none;gap:10px;flex-direction:column;margin-top:10px;}"
+    ".wifi-scan-card{border:1px solid rgba(0,243,255,0.3);background:rgba(0,0,0,0.22);padding:10px 12px;box-shadow:inset 0 0 12px rgba(0,243,255,0.08);}"
+    ".wifi-scan-top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:8px;}"
+    ".wifi-scan-ssid{color:var(--cyan);word-break:break-word;flex:1 1 auto;}"
+    ".wifi-scan-rssi{color:var(--pink);white-space:nowrap;}"
+    ".wifi-scan-meta{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;font-size:0.82rem;color:rgba(0,243,255,0.8);}"
+    ".wifi-scan-meta span:nth-child(odd){color:rgba(0,243,255,0.55);}"
+    "@media (max-width:640px){body{padding:10px;}.container{padding:14px;}.wifi-scan-table{display:none;}.wifi-scan-cards{display:flex;}}"
     "/* NEW UI STYLES */"
     ".toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:stretch;margin-bottom:15px;padding:10px;"
     "border:1px dashed var(--cyan);background:rgba(0,0,0,0.3);width:100%;box-sizing:border-box;}"
@@ -1006,6 +1073,15 @@ static const char k_index_html[] =
     "<table class=\"file-list wifi-profiles\"><thead><tr><th style=\"width:90px;\">STATE</th><th>SSID</th></tr></thead><tbody id=\"wifiProfilesBody\">"
     "<tr><td colspan=\"2\" style=\"color:rgba(0,243,255,0.55);\">NO SAVED NETWORKS</td></tr>"
     "</tbody></table>"
+    "<h3 style=\"border-bottom:1px solid var(--grid);display:inline-block;margin:14px 0 8px 0;\">VISIBLE NETWORKS</h3>"
+    "<div class=\"mini-toolbar\">"
+    "<button type=\"button\" id=\"btnWifiScan\" class=\"btn btn-main\" onclick=\"scanWifiNetworks()\">SCAN WI-FI</button>"
+    "</div>"
+    "<div id=\"wifiScanMsg\" style=\"color:rgba(0,243,255,0.65);font-size:0.82rem;margin-bottom:8px;\">PRESS SCAN TO VIEW AVAILABLE NETWORKS AND SIGNAL LEVEL.</div>"
+    "<table class=\"file-list wifi-profiles wifi-scan-table\"><thead><tr><th>SSID</th><th style=\"width:90px;\">RSSI</th><th style=\"width:70px;\">CH</th><th style=\"width:120px;\">AUTH</th><th style=\"width:170px;\">BSSID</th></tr></thead><tbody id=\"wifiScanBody\">"
+    "<tr><td colspan=\"5\" style=\"color:rgba(0,243,255,0.55);\">SCAN NOT STARTED</td></tr>"
+    "</tbody></table>"
+    "<div id=\"wifiScanCards\" class=\"wifi-scan-cards\"><div class=\"wifi-scan-card\" style=\"color:rgba(0,243,255,0.55);\">SCAN NOT STARTED</div></div>"
     "<button type=\"submit\" class=\"btn btn-green\">APPLY SETTINGS</button><div id=\"saveMsg\"></div>"
     "</form></div>"
     "<div id=\"filesView\" class=\"view\">"
@@ -1092,6 +1168,7 @@ static const char k_index_html[] =
     "let activeUploadXhr=null;let activeDownloadAbort=null;let activeDownloadXhr=null;"
     "let lastUsbMode=null;let sortKey='name';let sortDir=1;let currentTab='setup';"
     "let selectedWifiProfile=-1;"
+    "let wifiScanBusy=false;"
     "let usbTraceCfgDirty=false;"
     "function updateWifiProfileButtons(){document.getElementById('btnWifiUse').disabled=selectedWifiProfile<0;"
     "document.getElementById('btnWifiDel').disabled=selectedWifiProfile<0;}"
@@ -1108,6 +1185,14 @@ static const char k_index_html[] =
     "async function deleteWifiProfile(){if(selectedWifiProfile<0)return;if(!confirm('DELETE SELECTED WIFI PROFILE?'))return;const msg=document.getElementById('saveMsg');msg.textContent='DELETING PROFILE...';"
     "const r=await fetch('/api/wifi/profile/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:selectedWifiProfile})});const j=await r.json();"
     "msg.textContent=j.ok?'PROFILE DELETED':'ERROR: '+(j.error||'failed');if(j.ok){selectedWifiProfile=-1;filled=false;await updateStatus();await refreshWifiProfiles();}}"
+    "async function scanWifiNetworks(){if(wifiScanBusy)return;wifiScanBusy=true;const btn=document.getElementById('btnWifiScan');const msg=document.getElementById('wifiScanMsg');const tb=document.getElementById('wifiScanBody');const cards=document.getElementById('wifiScanCards');"
+    "btn.disabled=true;msg.textContent='SCANNING...';tb.innerHTML='<tr><td colspan=\"5\" style=\"color:rgba(0,243,255,0.55);\">SCANNING...</td></tr>';cards.innerHTML='<div class=\"wifi-scan-card\" style=\"color:rgba(0,243,255,0.55);\">SCANNING...</div>';"
+    "try{const r=await fetch('/api/wifi/scan',{method:'POST'});const j=await r.json();if(!j.ok){msg.textContent='SCAN ERROR: '+(j.error||'failed');tb.innerHTML='<tr><td colspan=\"5\" style=\"color:rgba(255,80,160,0.75);\">SCAN FAILED</td></tr>';return;}"
+    "const items=j.items||[];msg.textContent='FOUND '+items.length+' NETWORK'+(items.length===1?'':'S')+'.';tb.innerHTML='';"
+    "cards.innerHTML='';if(!items.length){tb.innerHTML='<tr><td colspan=\"5\" style=\"color:rgba(0,243,255,0.55);\">NO NETWORKS FOUND</td></tr>';cards.innerHTML='<div class=\"wifi-scan-card\" style=\"color:rgba(0,243,255,0.55);\">NO NETWORKS FOUND</div>';return;}"
+    "items.forEach(i=>{const tr=document.createElement('tr');const rssi=(i.rssi===undefined||i.rssi===null)?'':i.rssi;tr.innerHTML='<td>'+(i.ssid||'<hidden>')+'</td><td>'+rssi+' dBm</td><td>'+(i.channel||'')+'</td><td>'+(i.auth||'')+'</td><td>'+(i.bssid||'')+'</td>';tb.appendChild(tr);const card=document.createElement('div');card.className='wifi-scan-card';card.innerHTML='<div class=\"wifi-scan-top\"><div class=\"wifi-scan-ssid\">'+(i.ssid||'&lt;hidden&gt;')+'</div><div class=\"wifi-scan-rssi\">'+rssi+' dBm</div></div><div class=\"wifi-scan-meta\"><span>CH</span><span>'+(i.channel||'')+'</span><span>AUTH</span><span>'+(i.auth||'')+'</span><span>BSSID</span><span>'+(i.bssid||'')+'</span></div>';cards.appendChild(card);});}"
+    "catch(e){console.error(e);msg.textContent='SCAN ERROR';tb.innerHTML='<tr><td colspan=\"5\" style=\"color:rgba(255,80,160,0.75);\">SCAN FAILED</td></tr>';cards.innerHTML='<div class=\"wifi-scan-card\" style=\"color:rgba(255,80,160,0.75);\">SCAN FAILED</div>';}"
+    "finally{wifiScanBusy=false;btn.disabled=false;}}"
     "function fmt(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';return(b/1048576).toFixed(1)+' MB';}"
     "function fmtSize(b){if(!b)return'';if(b<1048576)return (b/1024).toFixed(1)+' KB';return (b/1048576).toFixed(2)+' MB';}"
     "function fmtDate(ts){if(!ts)return'';const d=new Date(ts*1000);return d.toLocaleString().replace(',', '');}"
@@ -1664,6 +1749,103 @@ static esp_err_t http_wifi_profile_delete(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t http_wifi_scan_post(httpd_req_t *req)
+{
+    enum
+    {
+        WIFI_SCAN_LIMIT = 24
+    };
+    wifi_ap_record_t records[WIFI_SCAN_LIMIT];
+    uint16_t count = WIFI_SCAN_LIMIT;
+    esp_err_t err;
+    bool busy = false;
+
+    state_lock();
+    busy = s_wifi_scan_running;
+    if (!busy)
+    {
+        s_wifi_scan_running = true;
+    }
+    state_unlock();
+
+    if (busy)
+    {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":false,\"error\":\"scan_busy\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    memset(records, 0, sizeof(records));
+    httpd_resp_set_type(req, "application/json");
+
+    err = ensure_wifi_scan_mode();
+    if (err != ESP_OK)
+    {
+        state_lock();
+        s_wifi_scan_running = false;
+        state_unlock();
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"scan_mode\",\"code\":\"%s\"}", esp_err_to_name(err));
+        httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    err = esp_wifi_scan_start(NULL, true);
+    if (err != ESP_OK)
+    {
+        state_lock();
+        s_wifi_scan_running = false;
+        state_unlock();
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"scan_start\",\"code\":\"%s\"}", esp_err_to_name(err));
+        httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    err = esp_wifi_scan_get_ap_records(&count, records);
+    if (err != ESP_OK)
+    {
+        state_lock();
+        s_wifi_scan_running = false;
+        state_unlock();
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"scan_read\",\"code\":\"%s\"}", esp_err_to_name(err));
+        httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    httpd_resp_sendstr_chunk(req, "{\"ok\":true,\"count\":");
+    char line[320];
+    snprintf(line, sizeof(line), "%u", (unsigned)count);
+    httpd_resp_sendstr_chunk(req, line);
+    httpd_resp_sendstr_chunk(req, ",\"items\":[");
+    for (uint16_t i = 0; i < count; ++i)
+    {
+        char ssid[CONFIG_STA_SSID_LEN * 2];
+        char bssid[18];
+        const wifi_ap_record_t *rec = &records[i];
+        json_sanitize(ssid, sizeof(ssid), (const char *)rec->ssid);
+        snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 rec->bssid[0], rec->bssid[1], rec->bssid[2],
+                 rec->bssid[3], rec->bssid[4], rec->bssid[5]);
+        if (i > 0)
+        {
+            httpd_resp_sendstr_chunk(req, ",");
+        }
+        snprintf(line, sizeof(line),
+                 "{\"ssid\":\"%s\",\"rssi\":%d,\"channel\":%u,\"auth\":\"%s\",\"bssid\":\"%s\"}",
+                 ssid, (int)rec->rssi, (unsigned)rec->primary, wifi_auth_mode_name(rec->authmode), bssid);
+        httpd_resp_sendstr_chunk(req, line);
+    }
+    httpd_resp_sendstr_chunk(req, "]}");
+    httpd_resp_sendstr_chunk(req, NULL);
+
+    state_lock();
+    s_wifi_scan_running = false;
+    state_unlock();
+    return ESP_OK;
+}
+
 static esp_err_t setup_http_start(void)
 {
     if (s_http)
@@ -1730,6 +1912,12 @@ static esp_err_t setup_http_start(void)
         .handler = http_wifi_profile_delete,
         .user_ctx = NULL,
     };
+    httpd_uri_t wifi_scan = {
+        .uri = "/api/wifi/scan",
+        .method = HTTP_POST,
+        .handler = http_wifi_scan_post,
+        .user_ctx = NULL,
+    };
 
     err = register_setup_uri_checked(s_http, &root);
     if (err != ESP_OK)
@@ -1774,6 +1962,13 @@ static esp_err_t setup_http_start(void)
         return err;
     }
     err = register_setup_uri_checked(s_http, &wifi_profile_delete);
+    if (err != ESP_OK)
+    {
+        httpd_stop(s_http);
+        s_http = NULL;
+        return err;
+    }
+    err = register_setup_uri_checked(s_http, &wifi_scan);
     if (err != ESP_OK)
     {
         httpd_stop(s_http);
