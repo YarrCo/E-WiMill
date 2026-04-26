@@ -6,6 +6,7 @@
 #include "nvs_flash.h"
 
 static const char *k_namespace = "wimill";
+static const uint8_t k_no_active_profile = 0xFF;
 
 static void copy_str(char *dst, size_t dst_len, const char *src)
 {
@@ -29,6 +30,7 @@ void config_load_defaults(wimill_config_t *cfg)
     copy_str(cfg->dev_name, sizeof(cfg->dev_name), "E-WiMill");
     copy_str(cfg->sta_ssid, sizeof(cfg->sta_ssid), "");
     copy_str(cfg->sta_psk, sizeof(cfg->sta_psk), "");
+    cfg->wifi_profile_active = k_no_active_profile;
     copy_str(cfg->last_sta_ip, sizeof(cfg->last_sta_ip), "0.0.0.0");
     copy_str(cfg->server_url, sizeof(cfg->server_url), CONFIG_SERVER_URL_DEFAULT);
     cfg->web_port = 8080;
@@ -37,6 +39,153 @@ void config_load_defaults(wimill_config_t *cfg)
     cfg->wifi_boot_mode = WIFI_BOOT_AP;
     cfg->usb_trace_mode = CONFIG_USB_TRACE_MODE_DEFAULT;
     cfg->usb_trace_interval_ms = CONFIG_USB_TRACE_INTERVAL_MS_DEFAULT;
+}
+
+static bool valid_profile_index(uint8_t index)
+{
+    return index < CONFIG_WIFI_PROFILE_MAX;
+}
+
+static void clear_profile_slot(wifi_profile_t *profile)
+{
+    if (!profile) {
+        return;
+    }
+    memset(profile, 0, sizeof(*profile));
+}
+
+void config_normalize(wimill_config_t *cfg)
+{
+    int active = -1;
+    int first_valid = -1;
+    int i;
+
+    if (!cfg) {
+        return;
+    }
+
+    for (i = 0; i < CONFIG_WIFI_PROFILE_MAX; ++i) {
+        cfg->wifi_profiles[i].ssid[CONFIG_STA_SSID_LEN - 1] = '\0';
+        cfg->wifi_profiles[i].psk[CONFIG_STA_PSK_LEN - 1] = '\0';
+        if (cfg->wifi_profiles[i].valid && cfg->wifi_profiles[i].ssid[0] != '\0') {
+            if (first_valid < 0) {
+                first_valid = i;
+            }
+        } else {
+            clear_profile_slot(&cfg->wifi_profiles[i]);
+        }
+    }
+
+    if (valid_profile_index(cfg->wifi_profile_active) &&
+        cfg->wifi_profiles[cfg->wifi_profile_active].valid &&
+        cfg->wifi_profiles[cfg->wifi_profile_active].ssid[0] != '\0') {
+        active = cfg->wifi_profile_active;
+    } else {
+        active = -1;
+    }
+
+    if (active < 0 && cfg->sta_ssid[0] != '\0') {
+        clear_profile_slot(&cfg->wifi_profiles[0]);
+        copy_str(cfg->wifi_profiles[0].ssid, sizeof(cfg->wifi_profiles[0].ssid), cfg->sta_ssid);
+        copy_str(cfg->wifi_profiles[0].psk, sizeof(cfg->wifi_profiles[0].psk), cfg->sta_psk);
+        cfg->wifi_profiles[0].valid = 1;
+        active = 0;
+        if (first_valid < 0) {
+            first_valid = 0;
+        }
+    }
+
+    if (active < 0) {
+        active = first_valid;
+    }
+
+    if (active >= 0) {
+        cfg->wifi_profile_active = (uint8_t)active;
+        copy_str(cfg->sta_ssid, sizeof(cfg->sta_ssid), cfg->wifi_profiles[active].ssid);
+        copy_str(cfg->sta_psk, sizeof(cfg->sta_psk), cfg->wifi_profiles[active].psk);
+    } else {
+        cfg->wifi_profile_active = k_no_active_profile;
+        copy_str(cfg->sta_ssid, sizeof(cfg->sta_ssid), "");
+        copy_str(cfg->sta_psk, sizeof(cfg->sta_psk), "");
+    }
+}
+
+int config_wifi_profile_count(const wimill_config_t *cfg)
+{
+    int count = 0;
+    int i;
+    if (!cfg) {
+        return 0;
+    }
+    for (i = 0; i < CONFIG_WIFI_PROFILE_MAX; ++i) {
+        if (cfg->wifi_profiles[i].valid && cfg->wifi_profiles[i].ssid[0] != '\0') {
+            ++count;
+        }
+    }
+    return count;
+}
+
+esp_err_t config_wifi_profile_upsert(wimill_config_t *cfg, const char *ssid, const char *psk, int *out_index)
+{
+    int free_index = -1;
+    int match_index = -1;
+    int i;
+
+    if (!cfg || !ssid || ssid[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    for (i = 0; i < CONFIG_WIFI_PROFILE_MAX; ++i) {
+        if (cfg->wifi_profiles[i].valid && strcmp(cfg->wifi_profiles[i].ssid, ssid) == 0) {
+            match_index = i;
+            break;
+        }
+        if (free_index < 0 && !cfg->wifi_profiles[i].valid) {
+            free_index = i;
+        }
+    }
+
+    if (match_index < 0) {
+        if (free_index < 0) {
+            return ESP_ERR_NO_MEM;
+        }
+        match_index = free_index;
+    }
+
+    clear_profile_slot(&cfg->wifi_profiles[match_index]);
+    copy_str(cfg->wifi_profiles[match_index].ssid, sizeof(cfg->wifi_profiles[match_index].ssid), ssid);
+    copy_str(cfg->wifi_profiles[match_index].psk, sizeof(cfg->wifi_profiles[match_index].psk), psk ? psk : "");
+    cfg->wifi_profiles[match_index].valid = 1;
+    cfg->wifi_profile_active = (uint8_t)match_index;
+    config_normalize(cfg);
+    if (out_index) {
+        *out_index = match_index;
+    }
+    return ESP_OK;
+}
+
+esp_err_t config_wifi_profile_activate(wimill_config_t *cfg, uint8_t index)
+{
+    if (!cfg || !valid_profile_index(index) || !cfg->wifi_profiles[index].valid ||
+        cfg->wifi_profiles[index].ssid[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    cfg->wifi_profile_active = index;
+    config_normalize(cfg);
+    return ESP_OK;
+}
+
+esp_err_t config_wifi_profile_delete(wimill_config_t *cfg, uint8_t index)
+{
+    if (!cfg || !valid_profile_index(index)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    clear_profile_slot(&cfg->wifi_profiles[index]);
+    if (cfg->wifi_profile_active == index) {
+        cfg->wifi_profile_active = k_no_active_profile;
+    }
+    config_normalize(cfg);
+    return ESP_OK;
 }
 
 static esp_err_t read_str(nvs_handle_t nvs, const char *key, char *out, size_t out_len)
@@ -163,15 +312,40 @@ esp_err_t config_load(wimill_config_t *cfg)
         }
     }
 
+    {
+        size_t required = sizeof(cfg->wifi_profiles);
+        err = nvs_get_blob(nvs, "wifi_prof", cfg->wifi_profiles, &required);
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+            nvs_close(nvs);
+            return err;
+        }
+    }
+
+    {
+        uint8_t active = cfg->wifi_profile_active;
+        err = nvs_get_u8(nvs, "wifi_act", &active);
+        if (err == ESP_OK) {
+            cfg->wifi_profile_active = active;
+        } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+            nvs_close(nvs);
+            return err;
+        }
+    }
+
     nvs_close(nvs);
+    config_normalize(cfg);
     return ESP_OK;
 }
 
 esp_err_t config_save(const wimill_config_t *cfg)
 {
+    wimill_config_t tmp;
     if (!cfg) {
         return ESP_ERR_INVALID_ARG;
     }
+
+    tmp = *cfg;
+    config_normalize(&tmp);
 
     nvs_handle_t nvs = 0;
     esp_err_t err = nvs_open(k_namespace, NVS_READWRITE, &nvs);
@@ -179,17 +353,19 @@ esp_err_t config_save(const wimill_config_t *cfg)
         return err;
     }
 
-    err = nvs_set_str(nvs, "dev_name", cfg->dev_name);
-    if (err == ESP_OK) err = nvs_set_str(nvs, "sta_ssid", cfg->sta_ssid);
-    if (err == ESP_OK) err = nvs_set_str(nvs, "sta_psk", cfg->sta_psk);
-    if (err == ESP_OK) err = nvs_set_str(nvs, "last_sta_ip", cfg->last_sta_ip);
-    if (err == ESP_OK) err = nvs_set_str(nvs, "server_url", cfg->server_url);
-    if (err == ESP_OK) err = nvs_set_u8(nvs, "server_en", cfg->server_enabled ? 1 : 0);
-    if (err == ESP_OK) err = nvs_set_u8(nvs, "wifi_boot", cfg->wifi_boot_mode);
-    if (err == ESP_OK) err = nvs_set_u16(nvs, "web_port", cfg->web_port);
-    if (err == ESP_OK) err = nvs_set_i32(nvs, "poll_sec", cfg->poll_interval_sec);
-    if (err == ESP_OK) err = nvs_set_u8(nvs, "trace_mode", cfg->usb_trace_mode);
-    if (err == ESP_OK) err = nvs_set_u32(nvs, "trace_int", cfg->usb_trace_interval_ms);
+    err = nvs_set_str(nvs, "dev_name", tmp.dev_name);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "sta_ssid", tmp.sta_ssid);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "sta_psk", tmp.sta_psk);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "last_sta_ip", tmp.last_sta_ip);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "server_url", tmp.server_url);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "server_en", tmp.server_enabled ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "wifi_boot", tmp.wifi_boot_mode);
+    if (err == ESP_OK) err = nvs_set_u16(nvs, "web_port", tmp.web_port);
+    if (err == ESP_OK) err = nvs_set_i32(nvs, "poll_sec", tmp.poll_interval_sec);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "trace_mode", tmp.usb_trace_mode);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, "trace_int", tmp.usb_trace_interval_ms);
+    if (err == ESP_OK) err = nvs_set_blob(nvs, "wifi_prof", tmp.wifi_profiles, sizeof(tmp.wifi_profiles));
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "wifi_act", tmp.wifi_profile_active);
     if (err == ESP_OK) err = nvs_commit(nvs);
 
     nvs_close(nvs);
