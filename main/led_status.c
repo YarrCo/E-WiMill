@@ -110,12 +110,12 @@ static void led_task(void *arg)
             setup_breathe();
             continue;
         }
-        if (s_wifi_disconnected) {
-            blink_pattern(96, 0, 24, 200, 800);
-            continue;
-        }
         if (s_wifi_scanning) {
             blink_pattern(0, 56, 72, 120, 120);
+            continue;
+        }
+        if (s_wifi_disconnected) {
+            blink_pattern(96, 0, 24, 200, 800);
             continue;
         }
         if (s_queue_syncing) {
