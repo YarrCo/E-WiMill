@@ -1256,6 +1256,7 @@ static const char k_index_html[] =
     "<tr><th>Parameter</th><th>Value</th></tr>"
     "<tr><td>Device Name</td><td id=\"valDevName\" class=\"val-num\">-</td></tr>"
     "<tr><td>Wi-Fi SSID</td><td id=\"valSsid\" class=\"val-ok\">-</td></tr>"
+    "<tr><td>BSSID</td><td id=\"valBssid\" class=\"val-num\">-</td></tr>"
     "<tr><td>IP Address</td><td id=\"valIp\" class=\"val-num\">-</td></tr>"
     "<tr><td>Last Known IP</td><td id=\"valLastIp\" class=\"val-num\">-</td></tr>"
     "<tr><td>Signal (RSSI)</td><td id=\"valRssi\" class=\"val-num\">-</td></tr>"
@@ -1492,6 +1493,7 @@ static const char k_index_html[] =
     "lastUsbMode=j.usb_mode;"
     "document.getElementById('valDevName').textContent=j.dev_name;"
     "document.getElementById('valSsid').textContent=j.ssid||j.ap_ssid;"
+    "document.getElementById('valBssid').textContent=j.bssid||'-';"
     "document.getElementById('valIp').textContent=j.sta_ip;"
     "document.getElementById('valLastIp').textContent=j.last_sta_ip||'-';"
     "document.getElementById('valRssi').textContent=j.rssi+' dBm';"
@@ -1660,6 +1662,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
 
     char sta_ip[16];
     char sta_error[32];
+    char bssid[18] = "";
     char mdns_name[32];
     bool sta_conn = false;
     bool sta_connecting = false;
@@ -1682,6 +1685,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
         if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK)
         {
             rssi = ap_info.rssi;
+            format_bssid_string(bssid, sizeof(bssid), ap_info.bssid);
         }
     }
 
@@ -1692,7 +1696,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
              "{\"mode\":\"%s\",\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
              "\"uptime_s\":%u,\"last_sta_ip\":\"%s\",\"usb_mode\":\"%s\",\"usb_host\":\"%s\","
              "\"sd_mounted\":%s,\"sta_connected\":%s,\"sta_connecting\":%s,"
-             "\"sta_ip\":\"%s\",\"sta_error\":\"%s\",\"ssid\":\"%s\",\"sta_psk\":\"%s\","
+             "\"sta_ip\":\"%s\",\"sta_error\":\"%s\",\"ssid\":\"%s\",\"bssid\":\"%s\",\"sta_psk\":\"%s\","
              "\"rssi\":%d,\"dev_name\":\"%s\",\"mdns_name\":\"%s\",\"web_port\":%u,"
              "\"server_url\":\"%s\",\"server_enabled\":%s,\"poll_interval_sec\":%d,\"wifi_boot\":\"%s\","
              "\"usb_trace_entries\":%u,\"usb_trace_lost\":%u,\"usb_trace_host_connected\":%s,"
@@ -1710,6 +1714,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
              sta_ip,
              sta_error,
              ssid,
+             bssid,
              psk,
              rssi,
              dev_name,
